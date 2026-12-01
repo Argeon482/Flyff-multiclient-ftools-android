@@ -1,0 +1,8 @@
+{
+  "name": "Flyff multiclient + ftools",
+  "description": "Flyff multiclient (Dual Client + 6-Slot Party Deck) and macro ftools for Android",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
