@@ -461,11 +461,17 @@ class SmartFlyffEngine(
                         }
                         if (resDialogVisible || consecutiveZeroHpTicks >= 4) {
                             mainCharDead = true
+                            manualCombatOverride = false
+                            previousCombatActive = false
+                            bufferWaveArmed = false
+                            bufferWaveCastsRemaining = 0
+                            pendingMentalSignLinkId = null
                             consecutiveAliveHpTicks = 0
                             consecutiveSafeHpTicks = 0
                             _state.update {
                                 it.copy(
                                     phase = SmartEnginePhase.DEAD_PAUSED,
+                                    manualCombatEnabled = false,
                                     lastTelemetry = "DEAD — All keys stopped (waiting for revive)"
                                 )
                             }

@@ -26,6 +26,7 @@ import com.example.flyff.BuffKeyLink
 import com.example.flyff.BuffTimerOcrReader
 import com.example.flyff.CharacterHudRegions
 import com.example.flyff.CombatRotationConfig
+import com.example.flyff.CombatSkillRule
 import com.example.flyff.FlyffCatalogEntry
 import com.example.flyff.FlyffIconMatcher
 import com.example.flyff.FlyffMacroCompiler
@@ -1710,6 +1711,17 @@ class ExampleRobolectricTest {
                 enabled = true,
                 manualCombatEnabled = true,
                 attackSkillKeyIds = listOf(atkKey.id),
+                attackSkills = listOf(
+                    CombatSkillRule(
+                        id = "r-atk-fast",
+                        skillKeyId = atkKey.id,
+                        priority = 0,
+                        cooldownMs = 0L,
+                        castDelayMs = 80L,
+                        requiresTarget = false,
+                        enabled = true
+                    )
+                ),
                 attackIntervalMs = 80L
             )
         )
@@ -1992,8 +2004,19 @@ class ExampleRobolectricTest {
             ),
             combatConfig = CombatRotationConfig(
                 enabled = true,
-                manualCombatEnabled = true,
+                manualCombatEnabled = false,
                 attackSkillKeyIds = listOf(atkKey.id),
+                attackSkills = listOf(
+                    CombatSkillRule(
+                        id = "r-atk-lifecycle",
+                        skillKeyId = atkKey.id,
+                        priority = 0,
+                        cooldownMs = 0L,
+                        castDelayMs = 60L,
+                        requiresTarget = false,
+                        enabled = true
+                    )
+                ),
                 attackIntervalMs = 60L
             )
         )
@@ -2031,6 +2054,7 @@ class ExampleRobolectricTest {
         )
 
         // STAGE 2: Char 1 Chat / Typing Pause -> stops ONLY ACCOUNT_1 keys while RM (ACCOUNT_2) continues!
+        engine.toggleManualCombat() // Enable ATK so A1 has active attacks to suppress during typing
         bridge.setAccount1TypingActive(true)
         a2MpPct.set(25) // RM needs MP pot
         delay(100L)
