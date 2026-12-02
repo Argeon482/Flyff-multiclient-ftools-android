@@ -7,9 +7,11 @@ import com.example.dualweb.DualLayoutMode
 import com.example.flyff.ActiveBuffDefinition
 import com.example.flyff.BarCalibrationSpec
 import com.example.flyff.BuffKeyLink
+import com.example.flyff.BuffScope
 import com.example.flyff.BuffTimerOcrReader
 import com.example.flyff.CharacterHudRegions
 import com.example.flyff.CombatRotationConfig
+import com.example.flyff.CombatSkillRule
 import com.example.flyff.CooldownSkillRule
 import com.example.flyff.FlyffBuiltinCatalog
 import com.example.flyff.FlyffIconMatcher
@@ -19,6 +21,7 @@ import com.example.flyff.FlyffSkillCatalogManager
 import com.example.flyff.FlyffVisionAnalyzer
 import com.example.flyff.HealRuleConfig
 import com.example.flyff.LayoutHudCalibration
+import com.example.flyff.PointSpec
 import com.example.flyff.RectSpec
 import com.example.flyff.ScannedSkillKey
 import com.example.flyff.SkillCategory
@@ -39,11 +42,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
-enum class HudNudgeTarget(val label: String) {
+enum class HudNudgeTarget(val label: String, val isPoint: Boolean = false) {
     HP("HP"),
     MP("MP"),
     FP("FP"),
-    BUFF_GRID("Buff Grid")
+    BUFF_GRID("Buff Grid"),
+    TARGET_BAR("Target Box"),
+    PARTY_LEADER("Leader Tap", isPoint = true),
+    BUFF_TOGGLE("Buff Toggle", isPoint = true)
 }
 
 data class PendingSlotDraft(
@@ -93,7 +99,8 @@ data class PendingBuffDraft(
 data class LiveVitalReadout(
     val hpPct: Int? = null,
     val mpPct: Int? = null,
-    val fpPct: Int? = null
+    val fpPct: Int? = null,
+    val targetSelected: Boolean? = null
 )
 
 data class TaskbarPreviewCapture(
@@ -420,10 +427,12 @@ class FlyffSetupController(
                     vitalTriggers = p.vitalTriggers.filterNot { it.skillKeyId == skillId },
                     healRule = p.healRule.copy(
                         healSkillKeyId = if (p.healRule.healSkillKeyId == skillId) null else p.healRule.healSkillKeyId,
+                        attackHealSkillKeyId = if (p.healRule.attackHealSkillKeyId == skillId) null else p.healRule.attackHealSkillKeyId,
                         secondaryHealSkillKeyId = if (p.healRule.secondaryHealSkillKeyId == skillId) null else p.healRule.secondaryHealSkillKeyId
                     ),
                     combatConfig = p.combatConfig.copy(
                         attackSkillKeyIds = p.combatConfig.attackSkillKeyIds.filterNot { it == skillId },
+                        attackSkills = p.combatConfig.attackSkills.filterNot { it.skillKeyId == skillId },
                         cooldownSkills = p.combatConfig.cooldownSkills.filterNot { it.skillKeyId == skillId }
                     ),
                     updatedAt = System.currentTimeMillis()
@@ -559,9 +568,10 @@ class FlyffSetupController(
     ) {
         val state = _uiState.value
         val layoutCal = state.profile.layouts[layoutMode] ?: return
-        val hud = layoutCal.charHuds[owner] ?: return
+        val rawHud = layoutCal.charHuds[owner] ?: return
         val screenW = layoutCal.screenWidth.coerceAtLeast(1)
         val screenH = layoutCal.screenHeight.coerceAtLeast(1)
+        val hud = FlyffVisionAnalyzer.ensureDerivedHudAnchors(rawHud, screenW, screenH)
 
         fun adjust(spec: RectSpec): RectSpec {
             val l = (spec.left + dx).coerceIn(0, screenW - 8)
@@ -569,6 +579,17 @@ class FlyffSetupController(
             val r = (spec.right + dx + dw).coerceIn(l + 8, screenW)
             val b = (spec.bottom + dy + dh).coerceIn(t + 4, screenH)
             return RectSpec.fromPixels(l, t, r, b, screenW, screenH)
+        }
+
+        fun adjustPoint(pt: PointSpec?): PointSpec {
+            val base = pt?.takeIf { it.isValid } ?: PointSpec.fromPixels(screenW / 6, screenH / 8, screenW, screenH)
+            val (px, py) = base.toScreenPoint(screenW, screenH)
+            return PointSpec.fromPixels(
+                x = (px.toInt() + dx).coerceIn(0, screenW - 1),
+                y = (py.toInt() + dy).coerceIn(0, screenH - 1),
+                screenW = screenW,
+                screenH = screenH
+            )
         }
 
         val updatedHud = when (target) {
@@ -580,8 +601,92 @@ class FlyffSetupController(
                 val estTile = (nextGrid.width / 7).coerceIn(22, 100)
                 hud.copy(buffGridRegion = nextGrid, estimatedTileWidth = estTile, estimatedTileHeight = estTile)
             }
+            HudNudgeTarget.TARGET_BAR -> {
+                val current = hud.targetBarRegion ?: return
+                hud.copy(targetBarRegion = adjust(current))
+            }
+            HudNudgeTarget.PARTY_LEADER -> hud.copy(partyLeaderTap = adjustPoint(hud.partyLeaderTap))
+            HudNudgeTarget.BUFF_TOGGLE -> hud.copy(buffToggleTap = adjustPoint(hud.buffToggleTap))
         }
 
+        applyUpdatedCharHud(layoutMode, owner, layoutCal, updatedHud)
+    }
+
+    /**
+     * Repositions the selected HUD pin (Party Leader tap or Buff Toggle tap) or recenters the
+     * Target Selected check box directly where the user tapped on the Step 3 HUD preview.
+     */
+    fun setHudAnchorFromPreviewTap(
+        layoutMode: DualLayoutMode,
+        owner: WebViewTarget,
+        target: HudNudgeTarget,
+        normX: Float,
+        normY: Float
+    ) {
+        val state = _uiState.value
+        val layoutCal = state.profile.layouts[layoutMode] ?: return
+        val rawHud = layoutCal.charHuds[owner] ?: return
+        val screenW = layoutCal.screenWidth.coerceAtLeast(1)
+        val screenH = layoutCal.screenHeight.coerceAtLeast(1)
+        val hud = FlyffVisionAnalyzer.ensureDerivedHudAnchors(rawHud, screenW, screenH)
+        val cx = (normX.coerceIn(0.005f, 0.995f) * screenW).toInt()
+        val cy = (normY.coerceIn(0.005f, 0.995f) * screenH).toInt()
+
+        val updatedHud = when (target) {
+            HudNudgeTarget.PARTY_LEADER -> hud.copy(
+                partyLeaderTap = PointSpec.fromPixels(cx, cy, screenW, screenH)
+            )
+            HudNudgeTarget.BUFF_TOGGLE -> hud.copy(
+                buffToggleTap = PointSpec.fromPixels(cx, cy, screenW, screenH)
+            )
+            HudNudgeTarget.TARGET_BAR -> {
+                val cur = hud.targetBarRegion?.toAndroidRect(screenW, screenH)
+                val halfW = ((cur?.width() ?: (screenW / 9)) / 2).coerceAtLeast(24)
+                val halfH = ((cur?.height() ?: (screenH / 28)) / 2).coerceAtLeast(12)
+                val l = (cx - halfW).coerceIn(0, screenW - 24)
+                val t = (cy - halfH).coerceIn(0, screenH - 12)
+                val r = (l + halfW * 2).coerceAtMost(screenW)
+                val b = (t + halfH * 2).coerceAtMost(screenH)
+                hud.copy(targetBarRegion = RectSpec.fromPixels(l, t, r, b, screenW, screenH))
+            }
+            else -> return
+        }
+        applyUpdatedCharHud(
+            layoutMode = layoutMode,
+            owner = owner,
+            layoutCal = layoutCal,
+            updatedHud = updatedHud,
+            statusNote = "Moved ${owner.shortLabel} ${target.label} to ($cx, $cy)."
+        )
+    }
+
+    fun resetAutoHudAnchors(layoutMode: DualLayoutMode, owner: WebViewTarget) {
+        val state = _uiState.value
+        val layoutCal = state.profile.layouts[layoutMode] ?: return
+        val rawHud = layoutCal.charHuds[owner] ?: return
+        val resetHud = FlyffVisionAnalyzer.ensureDerivedHudAnchors(
+            hud = rawHud,
+            screenW = layoutCal.screenWidth.coerceAtLeast(1),
+            screenH = layoutCal.screenHeight.coerceAtLeast(1),
+            forceReset = true
+        )
+        applyUpdatedCharHud(
+            layoutMode = layoutMode,
+            owner = owner,
+            layoutCal = layoutCal,
+            updatedHud = resetHud,
+            statusNote = "Auto-recomputed ${owner.shortLabel} Leader Tap, Buff Toggle & Target Box."
+        )
+    }
+
+    private fun applyUpdatedCharHud(
+        layoutMode: DualLayoutMode,
+        owner: WebViewTarget,
+        layoutCal: LayoutHudCalibration,
+        updatedHud: CharacterHudRegions,
+        statusNote: String? = null
+    ) {
+        val state = _uiState.value
         val updatedCal = layoutCal.copy(charHuds = layoutCal.charHuds + (owner to updatedHud))
         val preview = state.hudPreviewBitmap
         val updatedReadouts = if (preview != null && !preview.isRecycled && state.hudPreviewLayout == layoutMode) {
@@ -589,14 +694,16 @@ class FlyffSetupController(
         } else {
             state.liveVitalReadouts
         }
-
+        hasUserEditedProfile = true
         _uiState.update {
             it.copy(
                 profile = it.profile.copy(
                     layouts = it.profile.layouts + (layoutMode to updatedCal),
                     updatedAt = System.currentTimeMillis()
                 ),
-                liveVitalReadouts = updatedReadouts
+                liveVitalReadouts = updatedReadouts,
+                statusMessage = statusNote ?: it.statusMessage,
+                statusIsError = if (statusNote != null) false else it.statusIsError
             )
         }
     }
@@ -834,12 +941,17 @@ class FlyffSetupController(
             if (existing.any { it.skillKeyId == skillKeyId && it.activeBuffId == activeBuffId }) {
                 return@update state.copy(statusMessage = "This key and active buff are already linked.", statusIsError = false)
             }
+            val skill = state.profile.skillById(skillKeyId)
+            val buff = state.profile.buffById(activeBuffId)
             val nextPriority = (existing.maxOfOrNull { it.priority } ?: 0) + 10
             val newLink = BuffKeyLink(
                 skillKeyId = skillKeyId,
                 activeBuffId = activeBuffId,
                 refreshBelowSec = refreshBelowSec,
-                priority = nextPriority
+                priority = nextPriority,
+                buffScope = BuffKeyLink.defaultScopeForSkill(skill),
+                doubleCastIfMissing = BuffKeyLink.isMentalSignName(skill?.label) ||
+                    BuffKeyLink.isMentalSignName(buff?.label)
             )
             state.copy(
                 profile = state.profile.copy(
@@ -1018,6 +1130,111 @@ class FlyffSetupController(
 
     fun updateCombatConfig(transform: (CombatRotationConfig) -> CombatRotationConfig) {
         updateProfile { it.copy(combatConfig = transform(it.combatConfig)) }
+    }
+
+    fun toggleAttackSkillRule(skillKeyId: String) {
+        updateCombatConfig { c ->
+            val currentRules = if (c.attackSkills.isNotEmpty()) {
+                c.attackSkills.sortedBy { it.priority }
+            } else {
+                c.attackSkillKeyIds.mapIndexed { idx, id ->
+                    CombatSkillRule(
+                        skillKeyId = id,
+                        priority = (idx + 1) * 10,
+                        cooldownMs = 0L,
+                        castDelayMs = c.defaultCastDelayMs.coerceIn(
+                            CombatSkillRule.MIN_CAST_DELAY_MS,
+                            CombatSkillRule.MAX_CAST_DELAY_MS
+                        ),
+                        requiresTarget = true
+                    )
+                }
+            }
+            val exists = currentRules.any { it.skillKeyId == skillKeyId }
+            val nextRules = if (exists) {
+                currentRules.filterNot { it.skillKeyId == skillKeyId }
+                    .mapIndexed { idx, r -> r.copy(priority = (idx + 1) * 10) }
+            } else {
+                val nextPrio = ((currentRules.maxOfOrNull { it.priority } ?: 0) + 10)
+                currentRules + CombatSkillRule(
+                    skillKeyId = skillKeyId,
+                    priority = nextPrio,
+                    cooldownMs = 0L,
+                    castDelayMs = c.defaultCastDelayMs.coerceIn(
+                        CombatSkillRule.MIN_CAST_DELAY_MS,
+                        CombatSkillRule.MAX_CAST_DELAY_MS
+                    ),
+                    requiresTarget = true
+                )
+            }
+            c.copy(
+                attackSkills = nextRules,
+                attackSkillKeyIds = nextRules.map { it.skillKeyId }
+            )
+        }
+    }
+
+    fun updateAttackSkillRule(updated: CombatSkillRule) {
+        val clamped = updated.copy(
+            cooldownMs = updated.cooldownMs.coerceIn(0L, 600_000L),
+            castDelayMs = updated.castDelayMs.coerceIn(
+                CombatSkillRule.MIN_CAST_DELAY_MS,
+                CombatSkillRule.MAX_CAST_DELAY_MS
+            )
+        )
+        updateCombatConfig { c ->
+            val next = c.attackSkills.map { if (it.id == clamped.id) clamped else it }
+            c.copy(attackSkills = next)
+        }
+    }
+
+    fun moveAttackSkillRule(ruleId: String, direction: Int) {
+        updateCombatConfig { c ->
+            val sorted = c.attackSkills.sortedBy { it.priority }.toMutableList()
+            val idx = sorted.indexOfFirst { it.id == ruleId }
+            if (idx < 0) return@updateCombatConfig c
+            val targetIdx = (idx + direction).coerceIn(0, sorted.lastIndex)
+            if (targetIdx == idx) return@updateCombatConfig c
+            val item = sorted.removeAt(idx)
+            sorted.add(targetIdx, item)
+            val reindexed = sorted.mapIndexed { i, r -> r.copy(priority = (i + 1) * 10) }
+            c.copy(
+                attackSkills = reindexed,
+                attackSkillKeyIds = reindexed.map { it.skillKeyId }
+            )
+        }
+    }
+
+    fun applyDefaultCastDelayToAllAttackSkills(delayMs: Long) {
+        val clamped = delayMs.coerceIn(
+            CombatSkillRule.MIN_CAST_DELAY_MS,
+            CombatSkillRule.MAX_CAST_DELAY_MS
+        )
+        updateCombatConfig { c ->
+            val seededRules = if (c.attackSkills.isNotEmpty()) {
+                c.attackSkills.map { it.copy(castDelayMs = clamped) }
+            } else {
+                c.attackSkillKeyIds.mapIndexed { idx, id ->
+                    CombatSkillRule(
+                        skillKeyId = id,
+                        priority = (idx + 1) * 10,
+                        cooldownMs = 0L,
+                        castDelayMs = clamped,
+                        requiresTarget = true
+                    )
+                }
+            }
+            c.copy(
+                defaultCastDelayMs = clamped,
+                attackSkills = seededRules
+            )
+        }
+        _uiState.update {
+            it.copy(
+                statusMessage = "Applied ${clamped}ms post-cast delay to all attack rotation skills.",
+                statusIsError = false
+            )
+        }
     }
 
     fun addCooldownSkill(rule: CooldownSkillRule) {
@@ -1234,7 +1451,8 @@ class FlyffSetupController(
         LiveVitalReadout(
             hpPct = hud.hpBar?.let { FlyffVisionAnalyzer.measureBarFillPercent(frame, it) },
             mpPct = hud.mpBar?.let { FlyffVisionAnalyzer.measureBarFillPercent(frame, it) },
-            fpPct = hud.fpBar?.let { FlyffVisionAnalyzer.measureBarFillPercent(frame, it) }
+            fpPct = hud.fpBar?.let { FlyffVisionAnalyzer.measureBarFillPercent(frame, it) },
+            targetSelected = FlyffVisionAnalyzer.detectTargetSelected(frame, hud)
         )
 
     private fun suggestDefaultCategory(owner: WebViewTarget, groupKey: TaskbarGroupKey, slotIndex: Int): SkillCategory =
@@ -1274,10 +1492,18 @@ class FlyffSetupController(
 
     private fun autoWireRulesFromSkills(profile: FlyffProfile): FlyffProfile {
         var healRule = profile.healRule
+        val allHealKeys = profile.skillKeys.filter { it.category == SkillCategory.HEAL }
         if (profile.skillById(healRule.healSkillKeyId) == null) {
-            val healKey = profile.skillKeys.firstOrNull { it.category == SkillCategory.HEAL }
-            if (healKey != null) {
-                healRule = healRule.copy(healSkillKeyId = healKey.id)
+            val generalHealKey = allHealKeys.firstOrNull { !it.label.contains("rain", ignoreCase = true) }
+                ?: allHealKeys.firstOrNull()
+            if (generalHealKey != null) {
+                healRule = healRule.copy(healSkillKeyId = generalHealKey.id)
+            }
+        }
+        if (profile.skillById(healRule.attackHealSkillKeyId) == null) {
+            val attackHealKey = allHealKeys.firstOrNull { it.label.contains("rain", ignoreCase = true) }
+            if (attackHealKey != null) {
+                healRule = healRule.copy(attackHealSkillKeyId = attackHealKey.id)
             }
         }
 
@@ -1304,8 +1530,24 @@ class FlyffSetupController(
 
         var combat = profile.combatConfig
         val atkKeys = profile.skillKeys.filter { it.category == SkillCategory.ATTACK_AOE }.map { it.id }
-        if (combat.attackSkillKeyIds.isEmpty() && atkKeys.isNotEmpty()) {
-            combat = combat.copy(attackSkillKeyIds = atkKeys)
+        if (combat.attackSkills.isEmpty() && atkKeys.isNotEmpty()) {
+            val initialIds = combat.attackSkillKeyIds.ifEmpty { atkKeys }
+            val defaultDelay = combat.defaultCastDelayMs.coerceIn(
+                CombatSkillRule.MIN_CAST_DELAY_MS,
+                CombatSkillRule.MAX_CAST_DELAY_MS
+            )
+            combat = combat.copy(
+                attackSkillKeyIds = initialIds,
+                attackSkills = initialIds.mapIndexed { idx, keyId ->
+                    CombatSkillRule(
+                        skillKeyId = keyId,
+                        priority = (idx + 1) * 10,
+                        cooldownMs = 0L,
+                        castDelayMs = defaultDelay,
+                        requiresTarget = true
+                    )
+                }
+            )
         }
         val cdKeys = profile.skillKeys.filter { it.category == SkillCategory.COOLDOWN_SKILL }
         val existingCdIds = combat.cooldownSkills.map { it.skillKeyId }.toSet()
@@ -1336,18 +1578,25 @@ class FlyffSetupController(
         val existingLinks = profile.buffLinks.toMutableList()
         var nextPriority = (existingLinks.maxOfOrNull { it.priority } ?: 0) + 10
 
+        fun createAutoLink(skillKeyId: String, activeBuffId: String, priority: Int): BuffKeyLink {
+            val skill = profile.skillById(skillKeyId)
+            val buff = profile.buffById(activeBuffId)
+            return BuffKeyLink(
+                skillKeyId = skillKeyId,
+                activeBuffId = activeBuffId,
+                refreshBelowSec = 90,
+                priority = priority,
+                buffScope = BuffKeyLink.defaultScopeForSkill(skill),
+                doubleCastIfMissing = BuffKeyLink.isMentalSignName(skill?.label) ||
+                    BuffKeyLink.isMentalSignName(buff?.label)
+            )
+        }
+
         // 1. Direct key<->buff matches identified visually during Step 3 capture
         for ((keyId, buffId) in directVisualMatches) {
             if (buffKeys.any { it.id == keyId } && profile.activeBuffs.any { it.id == buffId }) {
                 if (existingLinks.none { it.skillKeyId == keyId && it.activeBuffId == buffId }) {
-                    existingLinks.add(
-                        BuffKeyLink(
-                            skillKeyId = keyId,
-                            activeBuffId = buffId,
-                            refreshBelowSec = 90,
-                            priority = nextPriority
-                        )
-                    )
+                    existingLinks.add(createAutoLink(keyId, buffId, nextPriority))
                     nextPriority += 10
                 }
             }
@@ -1362,14 +1611,7 @@ class FlyffSetupController(
 
             val already = existingLinks.any { it.skillKeyId == key.id && it.activeBuffId == matchingBuff.id }
             if (!already) {
-                existingLinks.add(
-                    BuffKeyLink(
-                        skillKeyId = key.id,
-                        activeBuffId = matchingBuff.id,
-                        refreshBelowSec = 90,
-                        priority = nextPriority
-                    )
-                )
+                existingLinks.add(createAutoLink(key.id, matchingBuff.id, nextPriority))
                 nextPriority += 10
             }
         }
@@ -1394,14 +1636,7 @@ class FlyffSetupController(
                 if (bestBuffId != null && bestScore >= 68 &&
                     existingLinks.none { it.skillKeyId == key.id && it.activeBuffId == bestBuffId }
                 ) {
-                    existingLinks.add(
-                        BuffKeyLink(
-                            skillKeyId = key.id,
-                            activeBuffId = bestBuffId,
-                            refreshBelowSec = 90,
-                            priority = nextPriority
-                        )
-                    )
+                    existingLinks.add(createAutoLink(key.id, bestBuffId, nextPriority))
                     nextPriority += 10
                 }
             }

@@ -1,6 +1,7 @@
 package com.example.flyff
 
 import android.graphics.Bitmap
+import android.view.KeyEvent
 import com.example.data.LogLevel
 import com.example.data.MacroRepository
 import com.example.dualweb.DualLayoutMode
@@ -27,6 +28,7 @@ enum class SmartEnginePhase(val label: String) {
     HEALING("Priority Heal"),
     POTION("Vital Pot"),
     BUFF_SWEEP("Initial Buffs"),
+    BUFFER_WAVE("Buffer Wave"),
     BUFFING("Safe Buff"),
     COMBAT("Combat"),
     CHAT_PAUSED("Chat · RM Active"),
@@ -60,6 +62,7 @@ data class SmartFlyffRuntimeState(
     val a2FpPct: Int? = null,
     val manualCombatEnabled: Boolean = false,
     val screenToggleMatched: Boolean = false,
+    val attackerTargetSelected: Boolean? = null,
     val nextBuffSummary: String = "",
     val buffStatuses: Map<String, BuffRuntimeStatus> = emptyMap(),
     val lastTelemetry: String = "Ready",
@@ -100,6 +103,7 @@ class SmartFlyffEngine(
     private val lastVitalTriggerMs = ConcurrentHashMap<String, Long>()
     private val lastBuffCastMs = ConcurrentHashMap<String, Long>()
     private val lastCooldownSkillMs = ConcurrentHashMap<String, Long>()
+    private val lastAttackSkillMs = ConcurrentHashMap<String, Long>()
     private val liveBuffStatuses = ConcurrentHashMap<String, BuffRuntimeStatus>()
     private val consecutiveMissingScans = ConcurrentHashMap<String, Int>()
     private val consecutiveLowTimerScans = ConcurrentHashMap<String, Int>()
@@ -108,9 +112,14 @@ class SmartFlyffEngine(
     private var lastPrimaryHealMs: Long = 0L
     private var lastSecondaryHealMs: Long = 0L
     private var buffCastGuardUntilMs: Long = 0L
-    private var lastAttackMs: Long = 0L
+    private var nextAttackAllowedMs: Long = 0L
     private var consecutiveSafeHpTicks: Int = 0
-    private var attackKeyRoundRobin: Int = 0
+    private var previousCombatActive: Boolean = false
+    private var bufferWaveArmed: Boolean = false
+    private var bufferWaveCastsRemaining: Int = 0
+    private var bufferTargetDeselected: Boolean = false
+    private var pendingBuffViewRestore: Boolean = false
+    private var pendingMentalSignLinkId: String? = null
     private val liveHudOverrides = ConcurrentHashMap<Pair<DualLayoutMode, WebViewTarget>, CharacterHudRegions>()
 
     @Volatile
@@ -164,6 +173,7 @@ class SmartFlyffEngine(
         lastVitalTriggerMs.clear()
         lastBuffCastMs.clear()
         lastCooldownSkillMs.clear()
+        lastAttackSkillMs.clear()
         liveBuffStatuses.clear()
         consecutiveMissingScans.clear()
         consecutiveLowTimerScans.clear()
@@ -173,11 +183,19 @@ class SmartFlyffEngine(
         lastPrimaryHealMs = 0L
         lastSecondaryHealMs = 0L
         buffCastGuardUntilMs = 0L
-        lastAttackMs = 0L
+        nextAttackAllowedMs = 0L
         consecutiveSafeHpTicks = 0
-        attackKeyRoundRobin = 0
+        previousCombatActive = manualCombatOverride
+        bufferWaveArmed = false
+        bufferWaveCastsRemaining = 0
+        bufferTargetDeselected = false
+        pendingBuffViewRestore = false
+        pendingMentalSignLinkId = null
         liveHudOverrides.clear()
-        initialBuffSweepActive = effectiveProfile.buffLinks.any { it.enabled }
+        val hasDirectSweepBuffs = effectiveProfile.buffLinks.any { link ->
+            link.enabled && isDirectSweepEligible(link, effectiveProfile)
+        }
+        initialBuffSweepActive = hasDirectSweepBuffs
         initialSweepScanCompleted = false
         buffReplacementPausedUntilMs = 0L
         mainCharDead = false
@@ -245,12 +263,18 @@ class SmartFlyffEngine(
         initialBuffSweepActive = false
         initialSweepScanCompleted = false
         buffReplacementPausedUntilMs = 0L
+        bufferWaveArmed = false
+        bufferWaveCastsRemaining = 0
+        bufferTargetDeselected = false
+        pendingBuffViewRestore = false
+        pendingMentalSignLinkId = null
         mainCharDead = false
         a1ChatPaused = false
         _state.update {
             it.copy(
                 status = ExecutionStatus.IDLE,
                 phase = SmartEnginePhase.IDLE,
+                attackerTargetSelected = null,
                 lastTelemetry = "Stopped"
             )
         }
@@ -496,7 +520,68 @@ class SmartFlyffEngine(
                         continue
                     }
 
-                    // 2. PRIORITY 1: IMMEDIATE HEALING (zero post-press blocking wait!)
+                    // Evaluate Attack Rotation active state BEFORE Healing & Buffs so:
+                    // - Healing picks Attacking Heal (ATK ON, e.g. Heal Rain) vs General Heal (ATK OFF, e.g. Normal Heal)
+                    // - Buffer self-buff wave arms automatically on ATK ON -> ATK OFF transition
+                    // - Attacker buffs wait until ATK is OFF and HP is safe
+                    val combatCfg = profile.combatConfig
+                    var toggleMatched = false
+                    if (combatCfg.enabled && combatCfg.useScreenToggleMatch) {
+                        val toggleTplId = activeLayoutCal.attackToggleTemplateId
+                        val toggleRect = activeLayoutCal.attackToggleRegion?.toAndroidRect(frame.width, frame.height)
+                        if (!toggleTplId.isNullOrBlank()) {
+                            val tpl = repository.loadTemplateBitmap(toggleTplId)
+                            if (tpl != null) {
+                                val res = screenDetector.matchTemplate(
+                                    frame,
+                                    tpl,
+                                    toggleRect,
+                                    combatCfg.toggleMinConfidencePct
+                                )
+                                tpl.recycle()
+                                toggleMatched = res.matched
+                            }
+                        }
+                    }
+                    val combatActive = manualCombatOverride || (combatCfg.enabled && toggleMatched)
+                    val bufferTarget = profile.bufferChar()
+                    val bufferHudRaw = activeLayoutCal.charHuds[bufferTarget]
+                    val bufferHud = bufferHudRaw?.let {
+                        FlyffVisionAnalyzer.ensureDerivedHudAnchors(it, frame.width, frame.height)
+                    }
+                    val attackerHudRaw = activeLayoutCal.charHuds[mainTarget]
+                    val attackerHud = attackerHudRaw?.let {
+                        FlyffVisionAnalyzer.ensureDerivedHudAnchors(it, frame.width, frame.height)
+                    }
+
+                    // Detect ATK ON <-> ATK OFF transitions
+                    if (previousCombatActive && !combatActive) {
+                        if (profile.enableBufferBuffing) {
+                            bufferWaveArmed = true
+                            bufferWaveCastsRemaining = profile.bufferBuffsPerWave.coerceIn(1, 6)
+                            pendingMentalSignLinkId = null
+                            repository.appendLog(
+                                profile.id,
+                                profile.name,
+                                "Buffer Wave",
+                                "Attack toggled OFF — armed buffer self-buff wave (max $bufferWaveCastsRemaining casts)",
+                                LogLevel.INFO
+                            )
+                        }
+                    } else if (!previousCombatActive && combatActive) {
+                        // User resumed attacking: immediately disarm pending buffer wave & restore leader target if deselected!
+                        bufferWaveArmed = false
+                        bufferWaveCastsRemaining = 0
+                        pendingMentalSignLinkId = null
+                        if (bufferTargetDeselected && bufferHud != null) {
+                            recoverBufferTargetAndBuffView(profile, bufferHud, bufferTarget, frame.width, frame.height)
+                        } else if (pendingBuffViewRestore && bufferHud != null) {
+                            toggleBufferBuffViewToFront(bufferHud, bufferTarget, frame.width, frame.height)
+                        }
+                    }
+                    previousCombatActive = combatActive
+
+                    // 2. PRIORITY 1: IMMEDIATE DUAL-MODE HEALING (Attacking Heal when ATK ON vs General Heal when ATK OFF)
                     var healedThisTick = false
                     val healRule = profile.healRule
                     val effectiveHealCadenceMs = healRule.healCadenceMs.coerceIn(30L, 1200L)
@@ -509,16 +594,24 @@ class SmartFlyffEngine(
                         !(a1ChatPaused && healRule.targetChar == WebViewTarget.ACCOUNT_1 && primaryHp == 0)
                     if (primaryNeedsHeal) {
                         consecutiveSafeHpTicks = 0
+                        // Emergency safety: if RM had deselected target for a self-buff wave, immediately tap Party Leader FIRST!
+                        if (bufferTargetDeselected && bufferHud != null) {
+                            bufferWaveArmed = false
+                            bufferWaveCastsRemaining = 0
+                            pendingMentalSignLinkId = null
+                            tapBufferPartyLeader(bufferHud, bufferTarget, frame.width, frame.height)
+                            pendingBuffViewRestore = true
+                        }
                         if (now - lastPrimaryHealMs >= effectiveHealCadenceMs) {
-                            val healSkill = profile.skillById(healRule.healSkillKeyId)
-                                ?: profile.skillKeys.firstOrNull { it.category == SkillCategory.HEAL }
+                            val healSkill = SmartFlyffDecisionLogic.selectPrimaryHealSkill(profile, combatActive)
                             if (healSkill != null && dispatchSkillKey(healSkill)) {
                                 lastPrimaryHealMs = now
                                 healedThisTick = true
+                                val healModeTag = if (combatActive) "ATK" else "GATH"
                                 _state.update {
                                     it.copy(
                                         phase = SmartEnginePhase.HEALING,
-                                        lastTelemetry = "HEAL ${healRule.targetChar.shortLabel} ($primaryHp% < ${healRule.triggerBelowPct}%)"
+                                        lastTelemetry = "HEAL[$healModeTag] ${healSkill.label} ($primaryHp% < ${healRule.triggerBelowPct}%)"
                                     )
                                 }
                             }
@@ -581,15 +674,162 @@ class SmartFlyffEngine(
                         consecutiveSafeHpTicks = 0
                     }
 
-                    // 4. PRIORITY 3: STARTUP / REVIVE FULL BUFF SWEEP -> 8-MIN WAIT -> TIMED REPLACEMENT
+                    // 4. PRIORITY 3: SAFE BUFFING (ONLY WHEN ATK IS OFF & HP IS SAFE)
+                    // - First: Restore Buff View on top of Party UI if an emergency heal interrupted a wave
+                    // - Second: Armed Buffer Self-Buff Wave on ATK de-toggle (ESC -> up to 2 casts, Mental Sign 2x if missing -> Tap Party Leader -> Double-tap Buff Toggle)
+                    // - Third: Initial sweep / Ongoing direct buffs (Attacker buffs if enabled + Buffer Self-Only buffs without deselecting)
                     val safeForBuff = !primaryNeedsHeal &&
                         !secondaryNeedsHeal &&
                         consecutiveSafeHpTicks >= healRule.postHealStabilizeChecks.coerceAtLeast(1)
                     var castBuffThisTick = false
 
-                    if (initialBuffSweepActive && initialSweepScanCompleted) {
+                    if (!combatActive && safeForBuff && pendingBuffViewRestore && bufferHud != null) {
+                        toggleBufferBuffViewToFront(bufferHud, bufferTarget, frame.width, frame.height)
+                    }
+
+                    if (!combatActive && safeForBuff && bufferWaveArmed && profile.enableBufferBuffing) {
+                        if (now >= buffCastGuardUntilMs) {
+                            val pendingMsId = pendingMentalSignLinkId
+                            if (pendingMsId != null) {
+                                // Execute Mental Sign 2nd cast (boosted INT lock-in), consuming the 2nd wave slot
+                                val msLink = profile.buffLinks.firstOrNull { it.id == pendingMsId }
+                                val msSkill = msLink?.let { profile.skillById(it.skillKeyId) }
+                                pendingMentalSignLinkId = null
+                                if (msLink != null && msSkill != null && dispatchSkillKey(msSkill)) {
+                                    bufferWaveCastsRemaining = (bufferWaveCastsRemaining - 1).coerceAtLeast(0)
+                                    lastBuffCastMs[msLink.id] = now
+                                    consecutiveMissingScans[msLink.id] = 0
+                                    consecutiveLowTimerScans[msLink.id] = 0
+                                    timerOcrReader.clearCache(msLink.activeBuffId)
+                                    liveBuffStatuses[msLink.id]?.let { st ->
+                                        liveBuffStatuses[msLink.id] = st.copy(detected = true, needsRefresh = false)
+                                    }
+                                    buffCastGuardUntilMs = now + msLink.castGuardMs.coerceIn(320L, 1500L)
+                                    castBuffThisTick = true
+                                    _state.update {
+                                        it.copy(
+                                            phase = SmartEnginePhase.BUFFER_WAVE,
+                                            nextBuffSummary = "${msSkill.label} (2/2 INT)",
+                                            buffStatuses = liveBuffStatuses.toMap(),
+                                            lastTelemetry = "RM SELF-BUFF ${msSkill.label} (2/2 boosted INT)"
+                                        )
+                                    }
+                                    repository.appendLog(
+                                        profile.id,
+                                        profile.name,
+                                        "Buffer Wave",
+                                        "Mental Sign 2nd cast (${msSkill.shortBadge()}) — wave budget complete",
+                                        LogLevel.SUCCESS
+                                    )
+                                }
+                                // Wave complete after 2nd Mental Sign cast -> reselect Party Leader & bring Buff View to front
+                                if (bufferWaveCastsRemaining <= 0) {
+                                    delay(220L)
+                                    if (bufferTargetDeselected && bufferHud != null) {
+                                        recoverBufferTargetAndBuffView(profile, bufferHud, bufferTarget, frame.width, frame.height)
+                                    }
+                                    bufferWaveArmed = false
+                                    bufferWaveCastsRemaining = 0
+                                }
+                            } else if (bufferWaveCastsRemaining > 0) {
+                                val wavePick = SmartFlyffDecisionLogic.selectNextBufferTargetedWaveBuff(
+                                    profile = profile,
+                                    statuses = liveBuffStatuses,
+                                    lastBuffCastMs = lastBuffCastMs,
+                                    minRecastMs = effectiveMinBuffRecastMs(profile),
+                                    safeForBuff = true,
+                                    nowMs = now,
+                                    a1ChatPaused = a1ChatPaused
+                                )
+                                if (wavePick == null) {
+                                    // No more targeted buffer buffs needed right now -> recover target if we deselected
+                                    if (bufferTargetDeselected && bufferHud != null) {
+                                        delay(180L)
+                                        recoverBufferTargetAndBuffView(profile, bufferHud, bufferTarget, frame.width, frame.height)
+                                    }
+                                    bufferWaveArmed = false
+                                    bufferWaveCastsRemaining = 0
+                                } else {
+                                    // Deselect party leader once via ESC before casting targeted buffer buffs
+                                    if (!bufferTargetDeselected) {
+                                        dualWebInputBridge.dispatchKey(
+                                            keyCode = KeyEvent.KEYCODE_ESCAPE,
+                                            holdMs = 35L,
+                                            metaState = 0,
+                                            targetOverride = bufferTarget
+                                        )
+                                        bufferTargetDeselected = true
+                                        delay(130L)
+                                    }
+                                    if (dispatchSkillKey(wavePick.skill)) {
+                                        bufferWaveCastsRemaining = (bufferWaveCastsRemaining - 1).coerceAtLeast(0)
+                                        castBuffThisTick = true
+                                        if (wavePick.requiresDoubleCast && bufferWaveCastsRemaining > 0) {
+                                            // Mental Sign was expired: schedule 2nd cast using the 2nd wave slot!
+                                            pendingMentalSignLinkId = wavePick.link.id
+                                            buffCastGuardUntilMs = now + wavePick.link.castGuardMs.coerceIn(450L, 1800L)
+                                            _state.update {
+                                                it.copy(
+                                                    phase = SmartEnginePhase.BUFFER_WAVE,
+                                                    nextBuffSummary = "${wavePick.skill.label} (1/2 INT)",
+                                                    buffStatuses = liveBuffStatuses.toMap(),
+                                                    lastTelemetry = "RM SELF-BUFF ${wavePick.skill.label} (1/2 — double-casting)"
+                                                )
+                                            }
+                                            repository.appendLog(
+                                                profile.id,
+                                                profile.name,
+                                                "Buffer Wave",
+                                                "Mental Sign expired — cast 1/2 (${wavePick.skill.shortBadge()}), queueing 2nd cast",
+                                                LogLevel.SUCCESS
+                                            )
+                                        } else {
+                                            lastBuffCastMs[wavePick.link.id] = now
+                                            consecutiveMissingScans[wavePick.link.id] = 0
+                                            consecutiveLowTimerScans[wavePick.link.id] = 0
+                                            timerOcrReader.clearCache(wavePick.link.activeBuffId)
+                                            liveBuffStatuses[wavePick.link.id] = wavePick.status.copy(
+                                                detected = true,
+                                                needsRefresh = false
+                                            )
+                                            buffCastGuardUntilMs = now + wavePick.link.castGuardMs.coerceIn(320L, 1500L)
+                                            val remainingNote = "$bufferWaveCastsRemaining left"
+                                            _state.update {
+                                                it.copy(
+                                                    phase = SmartEnginePhase.BUFFER_WAVE,
+                                                    nextBuffSummary = "${wavePick.skill.label} ($remainingNote)",
+                                                    buffStatuses = liveBuffStatuses.toMap(),
+                                                    lastTelemetry = "RM SELF-BUFF ${wavePick.skill.label} ($remainingNote)"
+                                                )
+                                            }
+                                            repository.appendLog(
+                                                profile.id,
+                                                profile.name,
+                                                "Buffer Wave",
+                                                "Cast RM buff ${wavePick.skill.label} (${wavePick.skill.shortBadge()}) — $remainingNote in wave",
+                                                LogLevel.SUCCESS
+                                            )
+                                            if (bufferWaveCastsRemaining <= 0) {
+                                                delay(220L)
+                                                if (bufferTargetDeselected && bufferHud != null) {
+                                                    recoverBufferTargetAndBuffView(profile, bufferHud, bufferTarget, frame.width, frame.height)
+                                                }
+                                                bufferWaveArmed = false
+                                                bufferWaveCastsRemaining = 0
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (bufferTargetDeselected && bufferHud != null) {
+                                    recoverBufferTargetAndBuffView(profile, bufferHud, bufferTarget, frame.width, frame.height)
+                                }
+                                bufferWaveArmed = false
+                            }
+                        }
+                    } else if (!combatActive && !bufferTargetDeselected && initialBuffSweepActive && initialSweepScanCompleted) {
                         val scannableLinks = profile.buffLinks.filter { link ->
-                            if (!link.enabled) return@filter false
+                            if (!link.enabled || !isDirectSweepEligible(link, profile)) return@filter false
                             val def = profile.buffById(link.activeBuffId) ?: return@filter false
                             val hud = activeLayoutCal.charHuds[def.targetChar] ?: return@filter false
                             hud.buffGridRegion.isValid &&
@@ -642,8 +882,6 @@ class SmartFlyffEngine(
                                     )
                                 }
                             } else {
-                                // Check if all main-char buffs are now confirmed active OR all missing buffs
-                                // have completed their sweep attempts (wait until every buff is active or retried)
                                 val allConfirmedUp = sweepTargetLinks.all { l ->
                                     liveBuffStatuses[l.id]?.detected == true
                                 }
@@ -657,8 +895,17 @@ class SmartFlyffEngine(
                                 }
                             }
                         }
-                    } else if (!initialBuffSweepActive && now >= buffReplacementPausedUntilMs && safeForBuff && now >= buffCastGuardUntilMs) {
-                        val nextUrgentBuff = selectNextSingleBuffToCast(profile, liveBuffStatuses, safeForBuff = true, nowMs = now)
+                    } else if (!combatActive && !bufferTargetDeselected && !initialBuffSweepActive && safeForBuff && now >= buffCastGuardUntilMs) {
+                        val nextUrgentBuff = SmartFlyffDecisionLogic.selectNextDirectBuffToCast(
+                            profile = profile,
+                            statuses = liveBuffStatuses,
+                            lastBuffCastMs = lastBuffCastMs,
+                            minRecastMs = effectiveMinBuffRecastMs(profile),
+                            combatActive = false,
+                            safeForBuff = true,
+                            nowMs = now,
+                            a1ChatPaused = a1ChatPaused
+                        )
                         if (nextUrgentBuff != null) {
                             val (link, status, skill) = nextUrgentBuff
                             if (dispatchSkillKey(skill)) {
@@ -692,32 +939,9 @@ class SmartFlyffEngine(
                         }
                     }
 
-                    // 5. PRIORITY 4: COMBAT, ATTACK TOGGLE & TIMED COOLDOWN SKILLS
-                    val combatCfg = profile.combatConfig
-                    var toggleMatched = false
-                    if (combatCfg.enabled && combatCfg.useScreenToggleMatch) {
-                        val toggleTplId = activeLayoutCal.attackToggleTemplateId
-                        val toggleRect = activeLayoutCal.attackToggleRegion?.toAndroidRect(frame.width, frame.height)
-                        if (!toggleTplId.isNullOrBlank()) {
-                            val tpl = repository.loadTemplateBitmap(toggleTplId)
-                            if (tpl != null) {
-                                val res = screenDetector.matchTemplate(
-                                    frame,
-                                    tpl,
-                                    toggleRect,
-                                    combatCfg.toggleMinConfidencePct
-                                )
-                                tpl.recycle()
-                                toggleMatched = res.matched
-                            }
-                        }
-                    }
-
-                    val effectiveAttackKeyIds = combatCfg.attackSkillKeyIds.ifEmpty {
-                        profile.skillKeys.filter { it.category == SkillCategory.ATTACK_AOE }.map { it.id }
-                    }
-                    val combatActive = manualCombatOverride || (combatCfg.enabled && toggleMatched)
+                    // 5. PRIORITY 4: PRIORITY + COOLDOWN + PER-SKILL CAST DELAY + TARGET-AWARE COMBAT ROTATION
                     var actedInCombat = false
+                    var targetSelectedForState: Boolean? = null
                     if (combatCfg.enabled || manualCombatOverride) {
                         // Timed cooldown skills
                         for (cd in combatCfg.cooldownSkills) {
@@ -743,25 +967,42 @@ class SmartFlyffEngine(
                             }
                         }
 
-                        // Primary attack / AoE keys — fast multi-hit-per-second cadence (min 35ms, default 80ms)
-                        // Runs independently of RM healing (A1 can attack while A2 heals!)
-                        if (!actedInCombat && combatActive && effectiveAttackKeyIds.isNotEmpty() &&
-                            now - lastAttackMs >= combatCfg.attackIntervalMs.coerceAtLeast(35L)
-                        ) {
-                            val keyId = effectiveAttackKeyIds[attackKeyRoundRobin % effectiveAttackKeyIds.size]
-                            attackKeyRoundRobin++
-                            val atkSkill = profile.skillById(keyId)
-                            if (atkSkill != null && !(a1ChatPaused && atkSkill.owner == WebViewTarget.ACCOUNT_1)) {
-                                if (dispatchSkillKey(atkSkill)) {
-                                    lastAttackMs = now
-                                    actedInCombat = true
-                                    if (!healedThisTick && !firedPot && !castBuffThisTick) {
-                                        _state.update {
-                                            it.copy(
-                                                phase = SmartEnginePhase.COMBAT,
-                                                screenToggleMatched = toggleMatched,
-                                                lastTelemetry = "ATK ${atkSkill.label} (${atkSkill.shortBadge()})"
-                                            )
+                        // Priority + per-skill cooldown + per-skill animation delay + target-selected attack rotation
+                        if (combatActive) {
+                            val hasTarget = attackerHud?.let {
+                                FlyffVisionAnalyzer.detectTargetSelected(frame, it)
+                            } ?: true
+                            targetSelectedForState = hasTarget
+
+                            if (!actedInCombat) {
+                                val nextAtk = SmartFlyffDecisionLogic.selectNextAttackSkill(
+                                    profile = profile,
+                                    targetSelected = hasTarget,
+                                    lastAttackSkillMs = lastAttackSkillMs,
+                                    nextAttackAllowedMs = nextAttackAllowedMs,
+                                    nowMs = now,
+                                    a1ChatPaused = a1ChatPaused
+                                )
+                                if (nextAtk != null) {
+                                    val (rule, atkSkill) = nextAtk
+                                    if (dispatchSkillKey(atkSkill)) {
+                                        lastAttackSkillMs[rule.id] = now
+                                        val skillDelay = rule.castDelayMs.coerceIn(
+                                            CombatSkillRule.MIN_CAST_DELAY_MS,
+                                            CombatSkillRule.MAX_CAST_DELAY_MS
+                                        )
+                                        nextAttackAllowedMs = now + skillDelay
+                                        actedInCombat = true
+                                        if (!healedThisTick && !firedPot && !castBuffThisTick) {
+                                            val tgtBadge = if (hasTarget) "TGT" else "NO-TGT"
+                                            _state.update {
+                                                it.copy(
+                                                    phase = SmartEnginePhase.COMBAT,
+                                                    screenToggleMatched = toggleMatched,
+                                                    attackerTargetSelected = hasTarget,
+                                                    lastTelemetry = "ATK[$tgtBadge] ${atkSkill.label} (${skillDelay}ms)"
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -770,10 +1011,9 @@ class SmartFlyffEngine(
                     }
 
                     if (!healedThisTick && !firedPot && !castBuffThisTick && !actedInCombat) {
-                        val waitRemainingSec = ((buffReplacementPausedUntilMs - now) / 1000L).coerceAtLeast(0L).toInt()
                         val nextTxt = when {
+                            bufferWaveArmed && profile.enableBufferBuffing -> "RM Wave ($bufferWaveCastsRemaining left)"
                             initialBuffSweepActive -> "Initial buff check"
-                            waitRemainingSec > 0 -> "Buffs OK (${BuffTimerOcrReader.formatSecondsShort(waitRemainingSec)})"
                             else -> {
                                 val soonest = liveBuffStatuses.values
                                     .filter { it.remainingSeconds != null && it.remainingSeconds > 0 }
@@ -785,18 +1025,21 @@ class SmartFlyffEngine(
                         }
                         val idlePhase = when {
                             a1ChatPaused -> SmartEnginePhase.CHAT_PAUSED
-                            initialBuffSweepActive -> SmartEnginePhase.BUFF_SWEEP
+                            bufferWaveArmed && !combatActive && profile.enableBufferBuffing -> SmartEnginePhase.BUFFER_WAVE
+                            initialBuffSweepActive && !combatActive -> SmartEnginePhase.BUFF_SWEEP
+                            combatActive -> SmartEnginePhase.COMBAT
                             else -> SmartEnginePhase.SAFE_WATCH
                         }
-                        val idleLine = if (a1ChatPaused) {
-                            "A1 Chat paused (RM active)"
-                        } else {
-                            buildSafeWatchLine(currentLayout, a1Hp, a1Mp, a2Hp, a2Mp, nextTxt)
+                        val idleLine = when {
+                            a1ChatPaused -> "A1 Chat paused (RM active)"
+                            combatActive && targetSelectedForState == false -> "ATK ON · No target (waiting for No-Target AoE)"
+                            else -> buildSafeWatchLine(currentLayout, a1Hp, a1Mp, a2Hp, a2Mp, nextTxt)
                         }
                         _state.update {
                             it.copy(
                                 phase = idlePhase,
                                 screenToggleMatched = toggleMatched,
+                                attackerTargetSelected = targetSelectedForState,
                                 nextBuffSummary = nextTxt,
                                 buffStatuses = liveBuffStatuses.toMap(),
                                 lastTelemetry = idleLine
@@ -835,20 +1078,84 @@ class SmartFlyffEngine(
         timerOcrReader.clearCache()
         buffCastGuardUntilMs = 0L
         buffReplacementPausedUntilMs = 0L
+        bufferWaveArmed = false
+        bufferWaveCastsRemaining = 0
+        pendingMentalSignLinkId = null
         initialSweepScanCompleted = false
-        initialBuffSweepActive = profile.buffLinks.any { it.enabled }
+        initialBuffSweepActive = profile.buffLinks.any { it.enabled && isDirectSweepEligible(it, profile) }
     }
 
     private suspend fun completeInitialBuffSweep(profile: FlyffProfile, nowMs: Long, castCount: Int) {
-        val waitMs = effectiveMinBuffRecastMs(profile)
         initialBuffSweepActive = false
-        buffReplacementPausedUntilMs = nowMs + waitMs
-        val waitMins = (waitMs / 60_000L).coerceAtLeast(1L)
+        buffReplacementPausedUntilMs = 0L
         repository.appendLog(
             profile.id,
             profile.name,
             "Buff Sweep Done",
-            "All active buffs ready ($castCount cast) — waiting ${waitMins}m before replacement cycle",
+            "Initial direct buffs ready ($castCount cast) — monitoring active buff timers",
+            LogLevel.INFO
+        )
+    }
+
+    private fun isDirectSweepEligible(link: BuffKeyLink, profile: FlyffProfile): Boolean {
+        val buffDef = profile.buffById(link.activeBuffId) ?: return false
+        return when (buffDef.targetChar) {
+            profile.attackerChar() -> profile.enableAttackerBuffing
+            profile.bufferChar() -> profile.enableBufferBuffing && link.buffScope == BuffScope.SELF_ONLY
+            else -> profile.enableAttackerBuffing
+        }
+    }
+
+    private suspend fun tapBufferPartyLeader(
+        bufferHud: CharacterHudRegions,
+        bufferTarget: WebViewTarget,
+        screenW: Int,
+        screenH: Int
+    ) {
+        val anchored = FlyffVisionAnalyzer.ensureDerivedHudAnchors(bufferHud, screenW, screenH)
+        val leaderPt = anchored.partyLeaderTap ?: return
+        val (lx, ly) = leaderPt.toScreenPoint(screenW, screenH)
+        dualWebInputBridge.dispatchTap(
+            screenX = lx,
+            screenY = ly,
+            holdMs = 45L,
+            jitterPx = 2,
+            targetOverride = bufferTarget
+        )
+        bufferTargetDeselected = false
+    }
+
+    private suspend fun toggleBufferBuffViewToFront(
+        bufferHud: CharacterHudRegions,
+        bufferTarget: WebViewTarget,
+        screenW: Int,
+        screenH: Int
+    ) {
+        val anchored = FlyffVisionAnalyzer.ensureDerivedHudAnchors(bufferHud, screenW, screenH)
+        val togglePt = anchored.buffToggleTap ?: return
+        val (tx, ty) = togglePt.toScreenPoint(screenW, screenH)
+        // Toggle Buff view OFF then back ON so the Buff Grid draws on top of the Party UI
+        dualWebInputBridge.dispatchTap(tx, ty, holdMs = 45L, jitterPx = 2, targetOverride = bufferTarget)
+        delay(170L)
+        dualWebInputBridge.dispatchTap(tx, ty, holdMs = 45L, jitterPx = 2, targetOverride = bufferTarget)
+        pendingBuffViewRestore = false
+    }
+
+    private suspend fun recoverBufferTargetAndBuffView(
+        profile: FlyffProfile,
+        bufferHud: CharacterHudRegions,
+        bufferTarget: WebViewTarget,
+        screenW: Int,
+        screenH: Int
+    ) {
+        tapBufferPartyLeader(bufferHud, bufferTarget, screenW, screenH)
+        delay(180L)
+        toggleBufferBuffViewToFront(bufferHud, bufferTarget, screenW, screenH)
+        repository.appendLog(
+            profile.id,
+            profile.name,
+            "Buffer Wave Done",
+            "Reselected Party Leader & toggled Buff View back on top of Party UI",
             LogLevel.INFO
         )
     }
@@ -863,14 +1170,8 @@ class SmartFlyffEngine(
                 val profile = activeProfile ?: break
                 if (!dualWebInputBridge.isRoutingActive() || !screenDetector.isActive.value) break
 
-                val now = System.currentTimeMillis()
                 if (mainCharDead) {
                     delay(250L)
-                    continue
-                }
-                // During the post-sweep 8-minute wait, avoid unnecessary template/OCR churn
-                if (!initialBuffSweepActive && now < buffReplacementPausedUntilMs) {
-                    delay(500L)
                     continue
                 }
 
@@ -1073,37 +1374,6 @@ class SmartFlyffEngine(
         ).first()
     }
 
-    private fun selectNextSingleBuffToCast(
-        profile: FlyffProfile,
-        statuses: Map<String, BuffRuntimeStatus>,
-        safeForBuff: Boolean,
-        nowMs: Long
-    ): Triple<BuffKeyLink, BuffRuntimeStatus, ScannedSkillKey>? {
-        val minRecastMs = effectiveMinBuffRecastMs(profile)
-        val candidates = mutableListOf<Triple<BuffKeyLink, BuffRuntimeStatus, ScannedSkillKey>>()
-        for (link in profile.buffLinks) {
-            if (!link.enabled) continue
-            if (link.requiresSafeHp && !safeForBuff) continue
-            val lastCast = lastBuffCastMs[link.id] ?: 0L
-            // Enforce minimum buff recast interval (default 8 minutes = 480s) after casting a buff!
-            if (lastCast > 0L && nowMs - lastCast < minRecastMs) continue
-            val status = statuses[link.id] ?: continue
-            if (!status.needsRefresh) continue
-            val skill = profile.skillById(link.skillKeyId) ?: continue
-            if (a1ChatPaused && skill.owner == WebViewTarget.ACCOUNT_1) continue
-            candidates.add(Triple(link, status, skill))
-        }
-        if (candidates.isEmpty()) return null
-
-        // Missing buffs ALWAYS before expiring buffs; then lowest remaining seconds; then priority
-        return candidates.sortedWith(
-            compareBy<Triple<BuffKeyLink, BuffRuntimeStatus, ScannedSkillKey>>(
-                { it.second.detected }, // false (missing) first
-                { it.second.remainingSeconds ?: Int.MAX_VALUE },
-                { it.first.priority }
-            )
-        ).first()
-    }
 
     private suspend fun dispatchSkillKey(skill: ScannedSkillKey): Boolean {
         if (mainCharDead) return false

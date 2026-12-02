@@ -30,6 +30,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radar
@@ -37,6 +39,8 @@ import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SportsKabaddi
 import androidx.compose.material.icons.filled.VisibilityOff
+import com.example.flyff.BuffScope
+import com.example.flyff.CombatSkillRule
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -314,6 +318,12 @@ fun FlyffAutoSetupWizard(
                             onNudgeHud = { mode, owner, tgt, dx, dy, dw, dh ->
                                 controller.nudgeHudRegion(mode, owner, tgt, dx, dy, dw, dh)
                             },
+                            onTapPreviewAnchor = { mode, owner, tgt, nx, ny ->
+                                controller.setHudAnchorFromPreviewTap(mode, owner, tgt, nx, ny)
+                            },
+                            onResetAutoAnchors = { mode, owner ->
+                                controller.resetAutoHudAnchors(mode, owner)
+                            },
                             onReScanBuffGrid = { mode -> controller.reScanBuffTilesFromPreview(mode) },
                             onUpdatePendingBuff = { id, fn -> controller.updatePendingBuff(id, fn) },
                             onCommitPendingBuffs = { mode -> controller.commitPendingBuffs(mode) },
@@ -324,6 +334,7 @@ fun FlyffAutoSetupWizard(
                             canLiveCapture = canLiveCapture,
                             onAutoLink = { controller.autoLinkBuffsByName() },
                             onTestBuffMatchScores = onTestBuffMatchScores,
+                            onUpdateProfile = { controller.updateProfile(it) },
                             onUpdateMinRecastSec = { sec ->
                                 controller.updateProfile { it.copy(minBuffRecastSec = sec.coerceIn(0, 3600)) }
                             },
@@ -338,6 +349,10 @@ fun FlyffAutoSetupWizard(
                             onUpdateVitalRule = { controller.updateVitalTrigger(it) },
                             onRemoveVitalRule = { controller.removeVitalTrigger(it) },
                             onUpdateCombat = { controller.updateCombatConfig(it) },
+                            onToggleAttackSkill = { controller.toggleAttackSkillRule(it) },
+                            onUpdateAttackSkill = { controller.updateAttackSkillRule(it) },
+                            onMoveAttackSkill = { id, dir -> controller.moveAttackSkillRule(id, dir) },
+                            onApplyDefaultCastDelayToAll = { ms -> controller.applyDefaultCastDelayToAllAttackSkills(ms) },
                             onAddCooldownSkill = { controller.addCooldownSkill(it) },
                             onRemoveCooldownSkill = { controller.removeCooldownSkill(it) }
                         )
@@ -559,6 +574,7 @@ private fun FlyffBuffLinkerStep(
     canLiveCapture: Boolean,
     onAutoLink: () -> Unit,
     onTestBuffMatchScores: ((DualLayoutMode) -> Unit)?,
+    onUpdateProfile: ((FlyffProfile) -> FlyffProfile) -> Unit,
     onUpdateMinRecastSec: (Int) -> Unit,
     onAddLink: (skillKeyId: String, activeBuffId: String, refreshBelowSec: Int) -> Unit,
     onUpdateLink: (BuffKeyLink) -> Unit,
@@ -574,6 +590,112 @@ private fun FlyffBuffLinkerStep(
     val minRecastMinutes = (profile.minBuffRecastSec / 60).coerceIn(0, 60)
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+        // Global Buff Automation Toggles (Attacker & Buffer independently toggleable)
+        Surface(
+            color = SlateWell,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, EmeraldRun.copy(alpha = 0.45f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.padding(12.dp)
+            ) {
+                Text(
+                    text = "BUFF AUTOMATION MODES (ATK OFF & SAFE HP)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = EmeraldRun,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Buff Attacker (${profile.attackerChar().shortLabel})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Refreshes attacker buffs only when Attack is OFF and HP is safe.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextDim
+                        )
+                    }
+                    Switch(
+                        checked = profile.enableAttackerBuffing,
+                        onCheckedChange = { enabled -> onUpdateProfile { it.copy(enableAttackerBuffing = enabled) } },
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = ElectricCyan),
+                        modifier = Modifier.testTag("toggle_buff_attacker")
+                    )
+                }
+                HorizontalDivider(color = HairlineBorder)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Buff Buffer (${profile.bufferChar().shortLabel} · On ATK De-toggle)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "When ATK turns OFF: ESC → up to ${profile.bufferBuffsPerWave} casts (Mental Sign x2 if expired) → Tap Leader → Buff Toggle x2.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextDim
+                        )
+                    }
+                    Switch(
+                        checked = profile.enableBufferBuffing,
+                        onCheckedChange = { enabled -> onUpdateProfile { it.copy(enableBufferBuffing = enabled) } },
+                        colors = SwitchDefaults.colors(checkedThumbColor = ObsidianBg, checkedTrackColor = EmeraldRun),
+                        modifier = Modifier.testTag("toggle_buff_buffer")
+                    )
+                }
+                if (profile.enableBufferBuffing) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Max RM Buff Casts Per Wave",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateProfile { it.copy(bufferBuffsPerWave = (it.bufferBuffsPerWave - 1).coerceAtLeast(1)) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier.height(40.dp).testTag("buffer_wave_minus_btn")
+                        ) { Text("-1", color = TextPrimary) }
+                        Text(
+                            text = "${profile.bufferBuffsPerWave}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = EmeraldRun,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateProfile { it.copy(bufferBuffsPerWave = (it.bufferBuffsPerWave + 1).coerceAtMost(6)) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            modifier = Modifier.height(40.dp).testTag("buffer_wave_plus_btn")
+                        ) { Text("+1", color = TextPrimary) }
+                    }
+                }
+            }
+        }
+
         Surface(
             color = SlateWell,
             shape = RoundedCornerShape(14.dp),
@@ -609,7 +731,7 @@ private fun FlyffBuffLinkerStep(
                 }
 
                 Text(
-                    text = "Pair each buff skill key (A1 self-buff or A2 RM buff) with its active buff icon. Buffs run in the background and will not re-cast until the minimum cooldown elapses.",
+                    text = "Pair each buff skill key with its active buff icon. Label each link as Party (requires ESC deselect on RM) or Self Only (no deselect needed).",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -971,6 +1093,47 @@ private fun FlyffBuffLinkerStep(
                                     )
                                 }
 
+                                // Individual Buff Scope (Self vs Party) & Mental Sign 2x rule
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    FilterChip(
+                                        selected = link.buffScope == BuffScope.PARTY_TARGETED,
+                                        onClick = { onUpdateLink(link.copy(buffScope = BuffScope.PARTY_TARGETED)) },
+                                        label = { Text("Party (ESC on RM)") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = VioletVar.copy(alpha = 0.24f),
+                                            selectedLabelColor = VioletVar
+                                        ),
+                                        modifier = Modifier.testTag("buff_scope_party_${link.id}")
+                                    )
+                                    FilterChip(
+                                        selected = link.buffScope == BuffScope.SELF_ONLY,
+                                        onClick = { onUpdateLink(link.copy(buffScope = BuffScope.SELF_ONLY)) },
+                                        label = { Text("Self (No ESC)") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = EmeraldRun.copy(alpha = 0.22f),
+                                            selectedLabelColor = EmeraldRun
+                                        ),
+                                        modifier = Modifier.testTag("buff_scope_self_${link.id}")
+                                    )
+                                    val isMentalFlag = link.doubleCastIfMissing ||
+                                        BuffKeyLink.isMentalSignName(skill?.label) ||
+                                        BuffKeyLink.isMentalSignName(buff?.label)
+                                    FilterChip(
+                                        selected = link.doubleCastIfMissing,
+                                        onClick = { onUpdateLink(link.copy(doubleCastIfMissing = !link.doubleCastIfMissing)) },
+                                        label = { Text(if (isMentalFlag) "Mental Sign 2x" else "2x if Expired") },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = AmberLogic.copy(alpha = 0.22f),
+                                            selectedLabelColor = AmberLogic
+                                        ),
+                                        modifier = Modifier.testTag("buff_mental_sign_${link.id}")
+                                    )
+                                }
+
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -1010,6 +1173,10 @@ private fun FlyffRulesAndCombatStep(
     onUpdateVitalRule: (VitalTriggerRule) -> Unit,
     onRemoveVitalRule: (String) -> Unit,
     onUpdateCombat: ((com.example.flyff.CombatRotationConfig) -> com.example.flyff.CombatRotationConfig) -> Unit,
+    onToggleAttackSkill: (String) -> Unit,
+    onUpdateAttackSkill: (CombatSkillRule) -> Unit,
+    onMoveAttackSkill: (String, Int) -> Unit,
+    onApplyDefaultCastDelayToAll: (Long) -> Unit,
     onAddCooldownSkill: (CooldownSkillRule) -> Unit,
     onRemoveCooldownSkill: (String) -> Unit
 ) {
@@ -1018,7 +1185,7 @@ private fun FlyffRulesAndCombatStep(
     val combat = profile.combatConfig
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
-        // 1. PRIORITY HEAL RULE
+        // 1. PRIORITY HEAL RULE (DUAL-MODE: ATTACKING HEAL VS GENERAL/GATHERING HEAL)
         Surface(
             color = SlateSurface,
             shape = RoundedCornerShape(14.dp),
@@ -1036,7 +1203,7 @@ private fun FlyffRulesAndCombatStep(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Default.Favorite, contentDescription = null, tint = RoseAlert, modifier = Modifier.size(18.dp))
-                        Text("PRIORITY 1 · HEALING (ALWAYS FIRST)", style = MaterialTheme.typography.labelMedium, color = RoseAlert, fontWeight = FontWeight.Bold)
+                        Text("PRIORITY 1 · DUAL-MODE HEALING", style = MaterialTheme.typography.labelMedium, color = RoseAlert, fontWeight = FontWeight.Bold)
                     }
                     Switch(
                         checked = heal.enabled,
@@ -1059,13 +1226,48 @@ private fun FlyffRulesAndCombatStep(
                         }
                     }
 
-                    Text("CAST HEAL SKILL KEY", style = MaterialTheme.typography.labelSmall, color = TextDim)
+                    Text("ATTACKING HEAL (ATK ON · e.g. Heal Rain)", style = MaterialTheme.typography.labelSmall, color = AmberLogic, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Used while fighting a wave (ATK ON). Falls back to General Heal if unset.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextDim
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        profile.skillKeys.forEach { k ->
+                            FilterChip(
+                                selected = heal.attackHealSkillKeyId == k.id,
+                                onClick = {
+                                    onUpdateHeal { r ->
+                                        r.copy(attackHealSkillKeyId = if (r.attackHealSkillKeyId == k.id) null else k.id)
+                                    }
+                                },
+                                label = { Text("${k.label} (${k.shortBadge()})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AmberLogic.copy(alpha = 0.22f),
+                                    selectedLabelColor = AmberLogic
+                                ),
+                                modifier = Modifier.testTag("attack_heal_chip_${k.id}")
+                            )
+                        }
+                    }
+
+                    Text("GENERAL / GATHERING HEAL (ATK OFF · e.g. Normal Heal)", style = MaterialTheme.typography.labelSmall, color = EmeraldRun, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Used while gathering mobs (ATK OFF) so the RM follows the attacker instead of pinning still.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextDim
+                    )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         profile.skillKeys.forEach { k ->
                             FilterChip(
                                 selected = heal.healSkillKeyId == k.id,
                                 onClick = { onUpdateHeal { it.copy(healSkillKeyId = k.id) } },
-                                label = { Text("${k.label} (${k.shortBadge()})") }
+                                label = { Text("${k.label} (${k.shortBadge()})") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = EmeraldRun.copy(alpha = 0.22f),
+                                    selectedLabelColor = EmeraldRun
+                                ),
+                                modifier = Modifier.testTag("general_heal_chip_${k.id}")
                             )
                         }
                     }
@@ -1276,44 +1478,280 @@ private fun FlyffRulesAndCombatStep(
                 }
 
                 if (combat.enabled) {
+                    val orderedRules = combat.effectiveAttackRules(profile.skillKeys)
+                    val selectedIds = orderedRules.map { it.skillKeyId }.toSet()
+
                     Text(
-                        text = "Use the live ATK pill on the floating bar to toggle attacking on/off while mobbing, or enable Attack Toggle icon matching.",
+                        text = "Skills fire strictly in priority order with individual cooldowns and per-skill post-cast animation delays. When no target is selected, only 'No Target' skills fire.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
 
-                    Text("ATTACK / AOE SKILL KEYS (TAP TO TOGGLE)", style = MaterialTheme.typography.labelSmall, color = TextDim)
+                    // Default Post-Cast Animation Delay (500ms default) + Apply to All
+                    Surface(
+                        color = SlateWell,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, AmberLogic.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Default Skill Cast Delay: ${combat.defaultCastDelayMs}ms",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = AmberLogic,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Text(
+                                        text = "Seeds each skill's delay (tune each skill below for fast/slow animations)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextDim
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onUpdateCombat {
+                                            it.copy(
+                                                defaultCastDelayMs = (it.defaultCastDelayMs - 50L).coerceAtLeast(
+                                                    CombatSkillRule.MIN_CAST_DELAY_MS
+                                                )
+                                            )
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.height(40.dp).testTag("combat_default_delay_minus")
+                                ) { Text("-50ms", color = TextPrimary) }
+                                OutlinedButton(
+                                    onClick = {
+                                        onUpdateCombat {
+                                            it.copy(
+                                                defaultCastDelayMs = (it.defaultCastDelayMs + 50L).coerceAtMost(
+                                                    CombatSkillRule.MAX_CAST_DELAY_MS
+                                                )
+                                            )
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.height(40.dp).testTag("combat_default_delay_plus")
+                                ) { Text("+50ms", color = TextPrimary) }
+                                Spacer(Modifier.weight(1f))
+                                Button(
+                                    onClick = { onApplyDefaultCastDelayToAll(combat.defaultCastDelayMs) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = AmberLogic, contentColor = ObsidianBg),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    modifier = Modifier
+                                        .height(40.dp)
+                                        .testTag("combat_default_cast_delay_apply_btn")
+                                ) {
+                                    Text("Apply to All", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+
+                    Text("ADD / REMOVE ATTACK SKILLS (TAP TO TOGGLE)", style = MaterialTheme.typography.labelSmall, color = TextDim)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         profile.skillKeys.forEach { k ->
-                            val selected = k.id in combat.attackSkillKeyIds
+                            val selected = k.id in selectedIds
                             FilterChip(
                                 selected = selected,
-                                onClick = {
-                                    onUpdateCombat { c ->
-                                        val next = if (selected) c.attackSkillKeyIds - k.id else c.attackSkillKeyIds + k.id
-                                        c.copy(attackSkillKeyIds = next)
-                                    }
-                                },
+                                onClick = { onToggleAttackSkill(k.id) },
                                 label = { Text("${k.label} (${k.shortBadge()})") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = AmberLogic.copy(alpha = 0.22f),
                                     selectedLabelColor = AmberLogic
-                                )
+                                ),
+                                modifier = Modifier.testTag("toggle_attack_skill_${k.id}")
                             )
                         }
                     }
 
-                    OutlinedTextField(
-                        value = combat.attackIntervalMs.toString(),
-                        onValueChange = { v ->
-                            val ms = v.filter(Char::isDigit).toLongOrNull() ?: return@OutlinedTextField
-                            onUpdateCombat { it.copy(attackIntervalMs = ms.coerceIn(35L, 5000L)) }
-                        },
-                        label = { Text("Attack Cadence (ms · min 35ms)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (orderedRules.isNotEmpty()) {
+                        Text(
+                            text = "ATTACK ROTATION PRIORITY, COOLDOWN & PER-SKILL DELAY (${orderedRules.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AmberLogic,
+                            fontWeight = FontWeight.Bold
+                        )
+                        orderedRules.forEachIndexed { idx, rule ->
+                            val skill = profile.skillById(rule.skillKeyId)
+                            Surface(
+                                color = SlateWell,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, if (rule.requiresTarget) AmberLogic.copy(alpha = 0.45f) else ElectricCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("attack_rule_card_${rule.id}")
+                            ) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.padding(10.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "#${idx + 1}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = AmberLogic,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${skill?.label ?: "?"} (${skill?.shortBadge() ?: ""})",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = TextPrimary,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "CD: ${if (rule.cooldownMs == 0L) "None" else "${rule.cooldownMs}ms"} · Delay: ${rule.castDelayMs}ms",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary,
+                                                fontFamily = FontFamily.Monospace
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onMoveAttackSkill(rule.id, -1) },
+                                            enabled = idx > 0,
+                                            modifier = Modifier.size(44.dp).testTag("atk_rule_up_${rule.id}")
+                                        ) {
+                                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Increase priority", tint = if (idx > 0) TextPrimary else TextDim)
+                                        }
+                                        IconButton(
+                                            onClick = { onMoveAttackSkill(rule.id, 1) },
+                                            enabled = idx < orderedRules.lastIndex,
+                                            modifier = Modifier.size(44.dp).testTag("atk_rule_down_${rule.id}")
+                                        ) {
+                                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Decrease priority", tint = if (idx < orderedRules.lastIndex) TextPrimary else TextDim)
+                                        }
+                                    }
+
+                                    // Target Requirement Toggle (Needs Target vs No Target Needed)
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        FilterChip(
+                                            selected = rule.requiresTarget,
+                                            onClick = { onUpdateAttackSkill(rule.copy(requiresTarget = true)) },
+                                            label = { Text("Needs Target") },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = AmberLogic.copy(alpha = 0.22f),
+                                                selectedLabelColor = AmberLogic
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("atk_rule_needs_target_${rule.id}")
+                                        )
+                                        FilterChip(
+                                            selected = !rule.requiresTarget,
+                                            onClick = { onUpdateAttackSkill(rule.copy(requiresTarget = false)) },
+                                            label = { Text("No Target (AoE)") },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = ElectricCyan.copy(alpha = 0.22f),
+                                                selectedLabelColor = ElectricCyan
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("atk_rule_no_target_${rule.id}")
+                                        )
+                                    }
+
+                                    // Per-skill Post-Cast Animation Delay (ms)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Cast Delay: ${rule.castDelayMs}ms",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = ElectricCyan,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                onUpdateAttackSkill(
+                                                    rule.copy(
+                                                        castDelayMs = (rule.castDelayMs - 50L).coerceAtLeast(
+                                                            CombatSkillRule.MIN_CAST_DELAY_MS
+                                                        )
+                                                    )
+                                                )
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                            modifier = Modifier.height(40.dp).testTag("atk_rule_delay_minus_${rule.id}")
+                                        ) { Text("-50", color = TextPrimary) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                onUpdateAttackSkill(
+                                                    rule.copy(
+                                                        castDelayMs = (rule.castDelayMs + 50L).coerceAtMost(
+                                                            CombatSkillRule.MAX_CAST_DELAY_MS
+                                                        )
+                                                    )
+                                                )
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                            modifier = Modifier.height(40.dp).testTag("atk_rule_delay_plus_${rule.id}")
+                                        ) { Text("+50", color = TextPrimary) }
+                                    }
+
+                                    // Per-skill Manual Cooldown (ms)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Cooldown: ${if (rule.cooldownMs == 0L) "0ms" else "${rule.cooldownMs}ms"}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = AmberLogic,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                onUpdateAttackSkill(rule.copy(cooldownMs = (rule.cooldownMs - 500L).coerceAtLeast(0L)))
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                            modifier = Modifier.height(40.dp).testTag("atk_rule_cd_minus_${rule.id}")
+                                        ) { Text("-0.5s", color = TextPrimary) }
+                                        OutlinedButton(
+                                            onClick = {
+                                                onUpdateAttackSkill(rule.copy(cooldownMs = (rule.cooldownMs + 500L).coerceAtMost(600_000L)))
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp),
+                                            modifier = Modifier.height(40.dp).testTag("atk_rule_cd_plus_${rule.id}")
+                                        ) { Text("+0.5s", color = TextPrimary) }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     HorizontalDivider(color = HairlineBorder)
                     Text("TIMED COOLDOWN SKILLS", style = MaterialTheme.typography.labelSmall, color = TextDim)

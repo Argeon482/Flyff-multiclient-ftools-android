@@ -100,6 +100,59 @@ data class RectSpec(
 }
 
 @Serializable
+data class PointSpec(
+    val x: Int = 0,
+    val y: Int = 0,
+    val normX: Float = 0f,
+    val normY: Float = 0f
+) {
+    val isValid: Boolean get() = (normX > 0f && normY > 0f) || (x > 0 && y > 0)
+
+    fun toScreenPoint(screenW: Int, screenH: Int): Pair<Float, Float> {
+        if (normX > 0f && normY > 0f && screenW > 0 && screenH > 0) {
+            return (normX * screenW).coerceIn(0f, (screenW - 1).toFloat()) to
+                (normY * screenH).coerceIn(0f, (screenH - 1).toFloat())
+        }
+        return x.toFloat().coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat()) to
+            y.toFloat().coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
+    }
+
+    companion object {
+        fun fromPixels(x: Int, y: Int, screenW: Int, screenH: Int): PointSpec {
+            val safeW = screenW.coerceAtLeast(1)
+            val safeH = screenH.coerceAtLeast(1)
+            val cx = x.coerceIn(0, safeW - 1)
+            val cy = y.coerceIn(0, safeH - 1)
+            return PointSpec(
+                x = cx,
+                y = cy,
+                normX = cx.toFloat() / safeW.toFloat(),
+                normY = cy.toFloat() / safeH.toFloat()
+            )
+        }
+
+        fun fromNormalized(normX: Float, normY: Float, screenW: Int, screenH: Int): PointSpec {
+            val nx = normX.coerceIn(0.001f, 0.999f)
+            val ny = normY.coerceIn(0.001f, 0.999f)
+            val safeW = screenW.coerceAtLeast(1)
+            val safeH = screenH.coerceAtLeast(1)
+            return PointSpec(
+                x = (nx * safeW).toInt().coerceIn(0, safeW - 1),
+                y = (ny * safeH).toInt().coerceIn(0, safeH - 1),
+                normX = nx,
+                normY = ny
+            )
+        }
+    }
+}
+
+@Serializable
+enum class BuffScope(val displayLabel: String, val shortLabel: String) {
+    PARTY_TARGETED("Party / Targeted", "Party"),
+    SELF_ONLY("Self Only (No Deselect)", "Self")
+}
+
+@Serializable
 data class BarCalibrationSpec(
     val vitalType: VitalType,
     val rect: RectSpec,
@@ -121,7 +174,10 @@ data class CharacterHudRegions(
     val fpBar: BarCalibrationSpec? = null,
     val buffGridRegion: RectSpec = RectSpec(),
     val estimatedTileWidth: Int = 44,
-    val estimatedTileHeight: Int = 44
+    val estimatedTileHeight: Int = 44,
+    val buffToggleTap: PointSpec? = null,
+    val partyLeaderTap: PointSpec? = null,
+    val targetBarRegion: RectSpec? = null
 ) {
     fun barFor(type: VitalType): BarCalibrationSpec? = when (type) {
         VitalType.HP -> hpBar
@@ -206,14 +262,28 @@ data class BuffKeyLink(
     val castGuardMs: Long = 180L,
     val requiresSafeHp: Boolean = true,
     val minConfidencePct: Int = 74,
+    val buffScope: BuffScope = BuffScope.PARTY_TARGETED,
+    val doubleCastIfMissing: Boolean = false,
     val enabled: Boolean = true
-)
+) {
+    companion object {
+        fun isMentalSignName(label: String?): Boolean {
+            if (label.isNullOrBlank()) return false
+            val norm = label.lowercase().replace(Regex("[^a-z0-9]"), "")
+            return norm.contains("mentalsign")
+        }
+
+        fun defaultScopeForSkill(skill: ScannedSkillKey?): BuffScope =
+            if (skill?.category == SkillCategory.SELF_BUFF) BuffScope.SELF_ONLY else BuffScope.PARTY_TARGETED
+    }
+}
 
 @Serializable
 data class HealRuleConfig(
     val enabled: Boolean = true,
     val targetChar: WebViewTarget = WebViewTarget.ACCOUNT_1,
-    val healSkillKeyId: String? = null,
+    val healSkillKeyId: String? = null, // General / Gathering heal (ATK OFF, e.g. Normal Heal)
+    val attackHealSkillKeyId: String? = null, // Attacking heal (ATK ON, e.g. Heal Rain)
     val triggerBelowPct: Int = 85,
     val safeBuffMinHpPct: Int = 92,
     val healCadenceMs: Long = 60L,
@@ -222,7 +292,13 @@ data class HealRuleConfig(
     val secondaryTargetChar: WebViewTarget = WebViewTarget.ACCOUNT_2,
     val secondaryHealSkillKeyId: String? = null,
     val secondaryTriggerBelowPct: Int = 78
-)
+) {
+    fun effectiveHealSkillId(combatActive: Boolean): String? = if (combatActive) {
+        attackHealSkillKeyId ?: healSkillKeyId
+    } else {
+        healSkillKeyId ?: attackHealSkillKeyId
+    }
+}
 
 @Serializable
 data class VitalTriggerRule(
@@ -246,15 +322,62 @@ data class CooldownSkillRule(
 )
 
 @Serializable
+data class CombatSkillRule(
+    val id: String = UUID.randomUUID().toString(),
+    val skillKeyId: String,
+    val priority: Int = 10,
+    val cooldownMs: Long = 0L,
+    val castDelayMs: Long = DEFAULT_CAST_DELAY_MS,
+    val requiresTarget: Boolean = true,
+    val enabled: Boolean = true
+) {
+    companion object {
+        const val DEFAULT_CAST_DELAY_MS = 500L
+        const val MIN_CAST_DELAY_MS = 50L
+        const val MAX_CAST_DELAY_MS = 10_000L
+    }
+}
+
+@Serializable
 data class CombatRotationConfig(
     val enabled: Boolean = false,
     val useScreenToggleMatch: Boolean = false,
     val manualCombatEnabled: Boolean = false,
     val toggleMinConfidencePct: Int = 85,
     val attackSkillKeyIds: List<String> = emptyList(),
+    val attackSkills: List<CombatSkillRule> = emptyList(),
+    val defaultCastDelayMs: Long = CombatSkillRule.DEFAULT_CAST_DELAY_MS,
     val attackIntervalMs: Long = 80L,
     val cooldownSkills: List<CooldownSkillRule> = emptyList()
-)
+) {
+    /**
+     * Resolves ordered per-skill attack rules. Uses explicit [attackSkills] when configured,
+     * falling back gracefully to legacy [attackSkillKeyIds] or ATTACK_AOE keys with the
+     * profile's [defaultCastDelayMs] so older saved profiles work seamlessly.
+     */
+    fun effectiveAttackRules(allSkillKeys: List<ScannedSkillKey>): List<CombatSkillRule> {
+        if (attackSkills.isNotEmpty()) {
+            return attackSkills.sortedBy { it.priority }
+        }
+        val legacyIds = attackSkillKeyIds.ifEmpty {
+            allSkillKeys.filter { it.category == SkillCategory.ATTACK_AOE }.map { it.id }
+        }
+        return legacyIds.mapIndexed { idx, keyId ->
+            CombatSkillRule(
+                id = "legacy_$keyId",
+                skillKeyId = keyId,
+                priority = (idx + 1) * 10,
+                cooldownMs = 0L,
+                castDelayMs = defaultCastDelayMs.coerceIn(
+                    CombatSkillRule.MIN_CAST_DELAY_MS,
+                    CombatSkillRule.MAX_CAST_DELAY_MS
+                ),
+                requiresTarget = true,
+                enabled = true
+            )
+        }
+    }
+}
 
 @Serializable
 data class FlyffProfile(
@@ -265,6 +388,9 @@ data class FlyffProfile(
     val pollingIntervalMs: Long = 45L,
     val buffScanIntervalMs: Long = 1500L,
     val minBuffRecastSec: Int = 480,
+    val enableAttackerBuffing: Boolean = true,
+    val enableBufferBuffing: Boolean = true,
+    val bufferBuffsPerWave: Int = 2,
     val schemaVersion: Int = 1,
     val skillKeys: List<ScannedSkillKey> = emptyList(),
     val activeBuffs: List<ActiveBuffDefinition> = emptyList(),
@@ -282,48 +408,95 @@ data class FlyffProfile(
     fun buffById(id: String?): ActiveBuffDefinition? =
         if (id == null) null else activeBuffs.firstOrNull { it.id == id }
 
+    fun attackerChar(): WebViewTarget = healRule.targetChar
+
+    fun bufferChar(): WebViewTarget =
+        if (healRule.targetChar == WebViewTarget.ACCOUNT_1) WebViewTarget.ACCOUNT_2 else WebViewTarget.ACCOUNT_1
+
     fun calibratedLayoutsSummary(): String {
         if (layouts.isEmpty()) return "No HUD calibrated"
         return layouts.keys.joinToString(" · ") { it.shortLabel }
     }
 
     /**
-     * Upgrades untouched v1 slow default timings (160ms poll, 220ms heal, 350ms attack,
-     * 950ms buff cast guard, 1500ms pot cooldown) to v2 instant-response defaults while
-     * preserving any custom timings set by the user after migration.
+     * Upgrades older schema profiles while preserving any user-customized timings and rules.
      */
     fun migrateIfNeeded(): FlyffProfile {
         if (schemaVersion >= CURRENT_SCHEMA_VERSION) return this
-        return copy(
-            schemaVersion = CURRENT_SCHEMA_VERSION,
-            pollingIntervalMs = if (pollingIntervalMs == 160L) 45L else pollingIntervalMs,
-            buffScanIntervalMs = if (buffScanIntervalMs == 1000L) 1500L else buffScanIntervalMs,
-            healRule = healRule.copy(
-                healCadenceMs = if (healRule.healCadenceMs == 220L) 60L else healRule.healCadenceMs
-            ),
-            vitalTriggers = vitalTriggers.map { rule ->
-                if (rule.cooldownMs == 1500L) rule.copy(cooldownMs = 350L) else rule
-            },
-            buffLinks = buffLinks.map { link ->
-                link.copy(
-                    castGuardMs = if (link.castGuardMs == 950L) 180L else link.castGuardMs,
-                    minConfidencePct = if (link.minConfidencePct == 82) 74 else link.minConfidencePct
+        var p = this
+        if (p.schemaVersion < 2) {
+            p = p.copy(
+                pollingIntervalMs = if (p.pollingIntervalMs == 160L) 45L else p.pollingIntervalMs,
+                buffScanIntervalMs = if (p.buffScanIntervalMs == 1000L) 1500L else p.buffScanIntervalMs,
+                healRule = p.healRule.copy(
+                    healCadenceMs = if (p.healRule.healCadenceMs == 220L) 60L else p.healRule.healCadenceMs
+                ),
+                vitalTriggers = p.vitalTriggers.map { rule ->
+                    if (rule.cooldownMs == 1500L) rule.copy(cooldownMs = 350L) else rule
+                },
+                buffLinks = p.buffLinks.map { link ->
+                    link.copy(
+                        castGuardMs = if (link.castGuardMs == 950L) 180L else link.castGuardMs,
+                        minConfidencePct = if (link.minConfidencePct == 82) 74 else link.minConfidencePct
+                    )
+                },
+                combatConfig = p.combatConfig.copy(
+                    attackIntervalMs = if (p.combatConfig.attackIntervalMs == 350L) 80L else p.combatConfig.attackIntervalMs
                 )
-            },
-            combatConfig = combatConfig.copy(
-                attackIntervalMs = if (combatConfig.attackIntervalMs == 350L) 80L else combatConfig.attackIntervalMs
             )
-        )
+        }
+        if (p.schemaVersion < 3) {
+            val migratedBuffLinks = p.buffLinks.map { link ->
+                val skill = p.skillById(link.skillKeyId)
+                val buff = p.buffById(link.activeBuffId)
+                val isMental = link.doubleCastIfMissing ||
+                    BuffKeyLink.isMentalSignName(skill?.label) ||
+                    BuffKeyLink.isMentalSignName(buff?.label)
+                val inferredScope = if (skill?.category == SkillCategory.SELF_BUFF) {
+                    BuffScope.SELF_ONLY
+                } else {
+                    link.buffScope
+                }
+                link.copy(
+                    buffScope = inferredScope,
+                    doubleCastIfMissing = isMental
+                )
+            }
+            val migratedCombat = if (p.combatConfig.attackSkills.isEmpty() && p.combatConfig.attackSkillKeyIds.isNotEmpty()) {
+                val rules = p.combatConfig.attackSkillKeyIds.mapIndexed { idx, keyId ->
+                    CombatSkillRule(
+                        skillKeyId = keyId,
+                        priority = (idx + 1) * 10,
+                        cooldownMs = 0L,
+                        castDelayMs = p.combatConfig.defaultCastDelayMs.coerceIn(
+                            CombatSkillRule.MIN_CAST_DELAY_MS,
+                            CombatSkillRule.MAX_CAST_DELAY_MS
+                        ),
+                        requiresTarget = true,
+                        enabled = true
+                    )
+                }
+                p.combatConfig.copy(attackSkills = rules)
+            } else {
+                p.combatConfig
+            }
+            p = p.copy(
+                buffLinks = migratedBuffLinks,
+                combatConfig = migratedCombat
+            )
+        }
+        return p.copy(schemaVersion = CURRENT_SCHEMA_VERSION)
     }
 
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 2
+        const val CURRENT_SCHEMA_VERSION = 3
     }
 }
 
 object FlyffLabelPresets {
     val quickSkillLabels: List<Pair<String, SkillCategory>> = listOf(
         "Heal" to SkillCategory.HEAL,
+        "Heal Rain" to SkillCategory.HEAL,
         "Haste" to SkillCategory.PARTY_BUFF,
         "Patience" to SkillCategory.PARTY_BUFF,
         "Quick Step" to SkillCategory.PARTY_BUFF,

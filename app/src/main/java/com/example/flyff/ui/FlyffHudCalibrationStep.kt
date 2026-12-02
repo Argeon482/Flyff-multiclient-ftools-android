@@ -91,6 +91,11 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VioletVar
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import com.example.flyff.FlyffVisionAnalyzer
+import com.example.flyff.PointSpec
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FlyffHudCalibrationStep(
@@ -100,6 +105,8 @@ fun FlyffHudCalibrationStep(
     onSelectLayoutMode: (DualLayoutMode) -> Unit,
     onCaptureMobileHud: (DualLayoutMode) -> Unit,
     onNudgeHud: (DualLayoutMode, WebViewTarget, HudNudgeTarget, dx: Int, dy: Int, dw: Int, dh: Int) -> Unit,
+    onTapPreviewAnchor: (DualLayoutMode, WebViewTarget, HudNudgeTarget, normX: Float, normY: Float) -> Unit = { _, _, _, _, _ -> },
+    onResetAutoAnchors: (DualLayoutMode, WebViewTarget) -> Unit = { _, _ -> },
     onReScanBuffGrid: (DualLayoutMode) -> Unit,
     onUpdatePendingBuff: (String, (PendingBuffDraft) -> PendingBuffDraft) -> Unit,
     onCommitPendingBuffs: (DualLayoutMode) -> Unit,
@@ -240,6 +247,18 @@ fun FlyffHudCalibrationStep(
                                         color = TextPrimary,
                                         fontFamily = FontFamily.Monospace
                                     )
+                                    val tgtText = when (r?.targetSelected) {
+                                        true -> "Target: SELECTED"
+                                        false -> "Target: NONE"
+                                        null -> "Target: --"
+                                    }
+                                    Text(
+                                        text = tgtText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (r?.targetSelected == true) EmeraldRun else TextDim,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (r?.targetSelected == true) FontWeight.Bold else FontWeight.Normal
+                                    )
                                 }
                             }
                         }
@@ -254,9 +273,24 @@ fun FlyffHudCalibrationStep(
                 !it.isRecycled && state.hudPreviewLayout == activeLayout
             }
             if (previewBmp != null) {
+                val tapPlaceable = nudgeTarget == HudNudgeTarget.PARTY_LEADER ||
+                    nudgeTarget == HudNudgeTarget.BUFF_TOGGLE ||
+                    nudgeTarget == HudNudgeTarget.TARGET_BAR
                 HudOverlayPreviewCard(
                     bitmap = previewBmp,
-                    calibration = layoutCal
+                    calibration = layoutCal,
+                    activeTapHint = if (tapPlaceable) {
+                        "Tap preview to place ${nudgeOwner.shortLabel} ${nudgeTarget.label}"
+                    } else {
+                        null
+                    },
+                    onPreviewTap = if (tapPlaceable) {
+                        { normX, normY ->
+                            onTapPreviewAnchor(activeLayout, nudgeOwner, nudgeTarget, normX, normY)
+                        }
+                    } else {
+                        null
+                    }
                 )
             }
 
@@ -278,14 +312,17 @@ fun FlyffHudCalibrationStep(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Default.Tune, contentDescription = null, tint = ElectricCyan, modifier = Modifier.size(16.dp))
                             Text(
-                                text = "FINE-TUNE BAR / BUFF BOX (${activeLayout.shortLabel})",
+                                text = "FINE-TUNE HUD & TAP ANCHORS (${activeLayout.shortLabel})",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = TextPrimary,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         if (previewBmp != null) {
@@ -295,7 +332,7 @@ fun FlyffHudCalibrationStep(
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = null, tint = VioletVar, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Re-Scan Buffs", color = VioletVar)
+                                Text("Re-Scan", color = VioletVar)
                             }
                         }
                     }
@@ -316,14 +353,58 @@ fun FlyffHudCalibrationStep(
                         nudgeOwner = layoutCal.charHuds.keys.first()
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         HudNudgeTarget.entries.forEach { tgt ->
+                            val accent = when (tgt) {
+                                HudNudgeTarget.TARGET_BAR -> AmberLogic
+                                HudNudgeTarget.PARTY_LEADER -> EmeraldRun
+                                HudNudgeTarget.BUFF_TOGGLE -> ElectricCyan
+                                else -> VioletVar
+                            }
                             FilterChip(
                                 selected = nudgeTarget == tgt,
                                 onClick = { nudgeTarget = tgt },
                                 label = { Text(tgt.label, maxLines = 1) },
-                                modifier = Modifier.weight(1f).height(44.dp)
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accent.copy(alpha = 0.22f),
+                                    selectedLabelColor = accent
+                                ),
+                                modifier = Modifier
+                                    .height(44.dp)
+                                    .testTag("hud_nudge_target_${tgt.name.lowercase()}")
                             )
+                        }
+                    }
+
+                    if (nudgeTarget == HudNudgeTarget.PARTY_LEADER ||
+                        nudgeTarget == HudNudgeTarget.BUFF_TOGGLE ||
+                        nudgeTarget == HudNudgeTarget.TARGET_BAR
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = when (nudgeTarget) {
+                                    HudNudgeTarget.PARTY_LEADER -> "Auto-placed on top Party Leader row. Tap preview or nudge to adjust."
+                                    HudNudgeTarget.BUFF_TOGGLE -> "Auto-placed on 'Buff xN' pill. Tapped 2x after Leader tap."
+                                    else -> "Auto-placed on Target Selected HP bar. Tap preview or nudge to adjust."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onResetAutoAnchors(activeLayout, nudgeOwner) },
+                                modifier = Modifier.testTag("reset_auto_hud_anchors_btn")
+                            ) {
+                                Text("Auto", color = ElectricCyan)
+                            }
                         }
                     }
 
@@ -338,14 +419,16 @@ fun FlyffHudCalibrationStep(
                         NudgeBtn("▲ Y", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, -stepPx, 0, 0) }
                         NudgeBtn("Y ▼", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, stepPx, 0, 0) }
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        NudgeBtn("-W", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, -stepPx, 0) }
-                        NudgeBtn("+W", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, stepPx, 0) }
-                        NudgeBtn("-H", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, 0, -stepPx) }
-                        NudgeBtn("+H", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, 0, stepPx) }
+                    if (!nudgeTarget.isPoint) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            NudgeBtn("-W", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, -stepPx, 0) }
+                            NudgeBtn("+W", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, stepPx, 0) }
+                            NudgeBtn("-H", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, 0, -stepPx) }
+                            NudgeBtn("+H", Modifier.weight(1f)) { onNudgeHud(activeLayout, nudgeOwner, nudgeTarget, 0, 0, 0, stepPx) }
+                        }
                     }
                 }
             }
@@ -440,7 +523,9 @@ fun FlyffHudCalibrationStep(
 @Composable
 private fun HudOverlayPreviewCard(
     bitmap: android.graphics.Bitmap,
-    calibration: LayoutHudCalibration
+    calibration: LayoutHudCalibration,
+    activeTapHint: String? = null,
+    onPreviewTap: ((normX: Float, normY: Float) -> Unit)? = null
 ) {
     val imgBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     val aspect = (bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.2f)
@@ -448,16 +533,17 @@ private fun HudOverlayPreviewCard(
     Surface(
         color = SlateWell,
         shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.4f)),
+        border = BorderStroke(1.dp, if (activeTapHint != null) AmberLogic.copy(alpha = 0.65f) else ElectricCyan.copy(alpha = 0.4f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier.padding(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = "CALIBRATED HUD OVERLAY (${calibration.layoutMode.shortLabel})",
@@ -465,11 +551,27 @@ private fun HudOverlayPreviewCard(
                     color = ElectricCyan,
                     fontWeight = FontWeight.Bold
                 )
-                Text(
-                    text = "HP=Red · MP=Cyan · FP=Green · Buffs=Violet",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextDim
-                )
+            }
+            Text(
+                text = "Bars: HP/MP/FP · Buffs=Violet · Target=Amber · Leader Pin=Green · Buff Toggle Pin=Cyan",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextDim
+            )
+            if (activeTapHint != null) {
+                Surface(
+                    color = AmberLogic.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, AmberLogic.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = activeTapHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AmberLogic,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
 
             Box(
@@ -483,6 +585,21 @@ private fun HudOverlayPreviewCard(
                 Box(
                     modifier = Modifier
                         .aspectRatio(aspect, matchHeightConstraintsFirst = true)
+                        .let { base ->
+                            if (onPreviewTap != null) {
+                                base.pointerInput(onPreviewTap) {
+                                    detectTapGestures { offset ->
+                                        if (size.width > 0 && size.height > 0) {
+                                            val nx = (offset.x / size.width.toFloat()).coerceIn(0.005f, 0.995f)
+                                            val ny = (offset.y / size.height.toFloat()).coerceIn(0.005f, 0.995f)
+                                            onPreviewTap(nx, ny)
+                                        }
+                                    }
+                                }
+                            } else {
+                                base
+                            }
+                        }
                 ) {
                     Image(
                         bitmap = imgBitmap,
@@ -507,11 +624,49 @@ private fun HudOverlayPreviewCard(
                             }
                         }
 
-                        calibration.charHuds.values.forEach { hud ->
+                        fun drawPin(pt: PointSpec?, color: Color) {
+                            if (pt == null || !pt.isValid) return
+                            val cx = pt.normX * size.width
+                            val cy = pt.normY * size.height
+                            val r = 10f
+                            drawCircle(
+                                color = color.copy(alpha = 0.25f),
+                                radius = r,
+                                center = Offset(cx, cy)
+                            )
+                            drawCircle(
+                                color = color,
+                                radius = r,
+                                center = Offset(cx, cy),
+                                style = Stroke(width = 2.8f)
+                            )
+                            drawLine(
+                                color = color,
+                                start = Offset(cx - r - 4f, cy),
+                                end = Offset(cx + r + 4f, cy),
+                                strokeWidth = 2.2f
+                            )
+                            drawLine(
+                                color = color,
+                                start = Offset(cx, cy - r - 4f),
+                                end = Offset(cx, cy + r + 4f),
+                                strokeWidth = 2.2f
+                            )
+                        }
+
+                        calibration.charHuds.values.forEach { rawHud ->
+                            val hud = FlyffVisionAnalyzer.ensureDerivedHudAnchors(
+                                rawHud,
+                                bitmap.width,
+                                bitmap.height
+                            )
                             drawSpec(hud.hpBar?.rect, RoseAlert, 3.5f)
                             drawSpec(hud.mpBar?.rect, ElectricCyan, 3.5f)
                             drawSpec(hud.fpBar?.rect, EmeraldRun, 3.5f)
                             drawSpec(hud.buffGridRegion, VioletVar, 3f)
+                            drawSpec(hud.targetBarRegion, AmberLogic, 3.2f)
+                            drawPin(hud.partyLeaderTap, EmeraldRun)
+                            drawPin(hud.buffToggleTap, ElectricCyan)
                         }
                         drawSpec(calibration.attackToggleRegion, AmberLogic, 3.5f)
                     }

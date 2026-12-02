@@ -773,6 +773,15 @@ object FlyffVisionAnalyzer {
         )
 
         val estTile = ((refinedBuffPanel.width() * 0.90f) / 7f).toInt().coerceIn(24, 84)
+        val (autoBuffToggle, autoPartyLeader, autoTargetRegion) = deriveAutoHudAnchors(
+            paneRect = safePane,
+            hpRect = hpRect,
+            fpRect = fpRect,
+            buffPanelRect = refinedBuffPanel,
+            estTile = estTile,
+            screenW = frame.width,
+            screenH = frame.height
+        )
 
         return CharacterHudRegions(
             owner = owner,
@@ -798,8 +807,246 @@ object FlyffVisionAnalyzer {
                 frame.height
             ),
             estimatedTileWidth = estTile,
-            estimatedTileHeight = estTile
+            estimatedTileHeight = estTile,
+            buffToggleTap = autoBuffToggle,
+            partyLeaderTap = autoPartyLeader,
+            targetBarRegion = autoTargetRegion
         )
+    }
+
+    /**
+     * Geometrically derives the Buff View Toggle tap (`Buff xN` pill), top Party Leader tap
+     * (exposed right half of row 1 under `Party xN`), and Target Selected HP-bar check box
+     * from the calibrated HP/FP bars and Active Buff panel.
+     */
+    fun deriveAutoHudAnchors(
+        paneRect: Rect,
+        hpRect: Rect,
+        fpRect: Rect,
+        buffPanelRect: Rect,
+        estTile: Int,
+        screenW: Int,
+        screenH: Int
+    ): Triple<PointSpec, PointSpec, RectSpec> {
+        val safeW = screenW.coerceAtLeast(1)
+        val safeH = screenH.coerceAtLeast(1)
+        val safePane = clampRect(paneRect, safeW, safeH)
+        val paneW = safePane.width().coerceAtLeast(100)
+        val paneH = safePane.height().coerceAtLeast(100)
+
+        val barLeft = hpRect.left
+        val barRight = hpRect.right
+        val barW = (barRight - barLeft).coerceAtLeast(36)
+        val barH = hpRect.height().coerceAtLeast(6)
+        val hudLeft = min(buffPanelRect.left, safePane.left + (paneW * 0.008f).toInt())
+
+        // 1. Buff View Toggle ("Buff x11" pill) directly under portrait, between FP bar and Buff icons
+        val toggleX = (hudLeft + ((barLeft - hudLeft) * 0.58f).roundToInt())
+            .coerceIn(safePane.left + 8, (safePane.right - 8).coerceAtLeast(safePane.left + 8))
+        val toggleY = if (buffPanelRect.top > fpRect.bottom + 8) {
+            ((fpRect.bottom + buffPanelRect.top) / 2)
+        } else {
+            fpRect.bottom + max(10, (barH * 1.45f).roundToInt())
+        }.coerceIn(safePane.top + 8, (safePane.bottom - 8).coerceAtLeast(safePane.top + 8))
+
+        // 2. Top Party Leader row (right side of row 1 directly beneath "Party xN", clear of the buff icons)
+        val leaderX = max(
+            buffPanelRect.right + max(6, estTile / 6),
+            barRight + (barW * 0.42f).roundToInt()
+        ).coerceIn(safePane.left + 12, (safePane.right - 12).coerceAtLeast(safePane.left + 12))
+        val leaderY = (buffPanelRect.top + max(10, (estTile * 0.42f).roundToInt()))
+            .coerceIn(safePane.top + 12, (safePane.bottom - 12).coerceAtLeast(safePane.top + 12))
+
+        // 3. Target Selected nameplate & HP/sub-bar box immediately right of portrait/wheel
+        val targetL = (barRight + (barW * 0.62f).roundToInt())
+            .coerceIn(safePane.left, (safePane.right - 32).coerceAtLeast(safePane.left))
+        val targetR = (barRight + (barW * 2.12f).roundToInt())
+            .coerceIn((targetL + 32).coerceAtMost(safePane.right), safePane.right)
+        val targetT = (fpRect.bottom + max(2, (barH * 0.25f).roundToInt()))
+            .coerceIn(safePane.top, (safePane.bottom - 20).coerceAtLeast(safePane.top))
+        val targetB = (targetT + max(26, (barH * 4.2f).roundToInt()).coerceAtMost((paneH * 0.085f).toInt().coerceAtLeast(26)))
+            .coerceIn((targetT + 16).coerceAtMost(safePane.bottom), safePane.bottom)
+
+        return Triple(
+            PointSpec.fromPixels(toggleX, toggleY, safeW, safeH),
+            PointSpec.fromPixels(leaderX, leaderY, safeW, safeH),
+            RectSpec.fromPixels(targetL, targetT, targetR, targetB, safeW, safeH)
+        )
+    }
+
+    /**
+     * Ensures [buffToggleTap], [partyLeaderTap], and [targetBarRegion] exist on any
+     * [CharacterHudRegions] (including legacy saved profiles) while preserving manual adjustments
+     * unless [forceReset] is true.
+     */
+    fun ensureDerivedHudAnchors(
+        hud: CharacterHudRegions,
+        screenW: Int,
+        screenH: Int,
+        forceReset: Boolean = false
+    ): CharacterHudRegions {
+        val hasAll = !forceReset &&
+            hud.buffToggleTap?.isValid == true &&
+            hud.partyLeaderTap?.isValid == true &&
+            hud.targetBarRegion?.isValid == true
+        if (hasAll) return hud
+
+        val safeW = screenW.coerceAtLeast(1)
+        val safeH = screenH.coerceAtLeast(1)
+        val paneRect = hud.paneRect.takeIf { it.isValid }?.toAndroidRect(safeW, safeH)
+            ?: Rect(0, 0, safeW, safeH)
+        val hpRect = hud.hpBar?.rect?.takeIf { it.isValid }?.toAndroidRect(safeW, safeH)
+            ?: Rect(
+                paneRect.left + (paneRect.width() * 0.078f).toInt(),
+                paneRect.top + (paneRect.height() * 0.014f).toInt(),
+                paneRect.left + (paneRect.width() * 0.151f).toInt(),
+                paneRect.top + (paneRect.height() * 0.026f).toInt()
+            )
+        val fpRect = hud.fpBar?.rect?.takeIf { it.isValid }?.toAndroidRect(safeW, safeH)
+            ?: Rect(hpRect.left, hpRect.bottom + hpRect.height() * 2, hpRect.right, hpRect.bottom + hpRect.height() * 3)
+        val buffRect = hud.buffGridRegion.takeIf { it.isValid }?.toAndroidRect(safeW, safeH)
+            ?: Rect(
+                paneRect.left + (paneRect.width() * 0.006f).toInt(),
+                fpRect.bottom + max(16, hpRect.height() * 2),
+                paneRect.left + (paneRect.width() * 0.185f).toInt(),
+                fpRect.bottom + max(80, hpRect.height() * 9)
+            )
+
+        val (autoToggle, autoLeader, autoTarget) = deriveAutoHudAnchors(
+            paneRect = paneRect,
+            hpRect = hpRect,
+            fpRect = fpRect,
+            buffPanelRect = buffRect,
+            estTile = hud.estimatedTileWidth.coerceIn(24, 84),
+            screenW = safeW,
+            screenH = safeH
+        )
+        return hud.copy(
+            buffToggleTap = if (forceReset || hud.buffToggleTap?.isValid != true) autoToggle else hud.buffToggleTap,
+            partyLeaderTap = if (forceReset || hud.partyLeaderTap?.isValid != true) autoLeader else hud.partyLeaderTap,
+            targetBarRegion = if (forceReset || hud.targetBarRegion?.isValid != true) autoTarget else hud.targetBarRegion
+        )
+    }
+
+    /**
+     * Fast (< 1ms) detector checking whether Flyff's Target Selected frame (mob or player)
+     * is currently visible inside [hud.targetBarRegion].
+     *
+     * Uses strict crimson-red HP bar hue/chroma rejection (immune to golden/orange sunset sky,
+     * snow, and terrain) plus a low-HP fallback combining a dark-maroon/crimson HP stub with
+     * the bright green mob gauge or blue player MP sub-bar directly underneath.
+     */
+    fun detectTargetSelected(frame: Bitmap, hud: CharacterHudRegions): Boolean {
+        val anchored = ensureDerivedHudAnchors(hud, frame.width, frame.height)
+        val spec = anchored.targetBarRegion ?: return false
+        if (!spec.isValid) return false
+        val rect = clampRect(spec.toAndroidRect(frame.width, frame.height), frame.width, frame.height)
+        val width = rect.width()
+        val height = rect.height()
+        if (width < 16 || height < 8) return false
+
+        val hsv = FloatArray(3)
+        val minRedSpan = max(10, (width * 0.12f).toInt())
+        val minSubBarSpan = max(14, (width * 0.22f).toInt())
+        val maxGapPx = 9
+
+        var consecutiveRedRows = 0
+        var bestConsecutiveRedRows = 0
+        var totalRedStubPixels = 0
+        var consecutiveSubBarRows = 0
+        var bestConsecutiveSubBarRows = 0
+
+        for (y in rect.top until rect.bottom) {
+            var curRedRun = 0
+            var bestRedRun = 0
+            var redGap = 0
+            var redCountRow = 0
+
+            var curSubRun = 0
+            var bestSubRun = 0
+            var subGap = 0
+
+            val inLowerHalf = y >= rect.top + (height * 0.35f).toInt()
+            for (x in rect.left until rect.right) {
+                val pixel = frame.getPixel(x, y)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                Color.colorToHSV(pixel, hsv)
+                val h = hsv[0]
+                val s = hsv[1]
+                val v = hsv[2]
+
+                val isWhiteOrBlackText = (s < 0.26f && v >= 0.34f) || (v < 0.16f && s < 0.38f)
+
+                // Strict vivid crimson HP bar (rejects orange sunset sky where hue ~ 25..45)
+                val isCrimsonHp = (h <= 14f || h >= 346f) &&
+                    s >= 0.48f &&
+                    v >= 0.42f &&
+                    r >= 130 &&
+                    (r - g) >= 58 &&
+                    (r - b) >= 58
+
+                // Dark maroon depleted HP track / stub
+                val isDarkMaroonStub = (h <= 18f || h >= 342f) &&
+                    s >= 0.40f &&
+                    v in 0.18f..0.44f &&
+                    r >= 52 &&
+                    (r - g) >= 22 &&
+                    (r - b) >= 20
+
+                if (isCrimsonHp) {
+                    redCountRow++
+                    totalRedStubPixels++
+                    curRedRun += 1 + redGap
+                    redGap = 0
+                    if (curRedRun > bestRedRun) bestRedRun = curRedRun
+                } else if (isWhiteOrBlackText && curRedRun > 0 && redGap < maxGapPx) {
+                    redGap++
+                } else {
+                    curRedRun = 0
+                    redGap = 0
+                }
+
+                if (isDarkMaroonStub && !inLowerHalf) {
+                    totalRedStubPixels++
+                }
+
+                if (inLowerHalf) {
+                    val isBlueMp = h in 192f..235f && s >= 0.45f && v >= 0.36f && (b - r) >= 48
+                    val isGreenGauge = h in 82f..152f && s >= 0.42f && v >= 0.34f && (g - r) >= 30 && (g - b) >= 26
+                    if (isBlueMp || isGreenGauge) {
+                        curSubRun += 1 + subGap
+                        subGap = 0
+                        if (curSubRun > bestSubRun) bestSubRun = curSubRun
+                    } else if (isWhiteOrBlackText && curSubRun > 0 && subGap < maxGapPx) {
+                        subGap++
+                    } else {
+                        curSubRun = 0
+                        subGap = 0
+                    }
+                }
+            }
+
+            if (bestRedRun >= minRedSpan && redCountRow >= max(6, minRedSpan / 2)) {
+                consecutiveRedRows++
+                if (consecutiveRedRows > bestConsecutiveRedRows) bestConsecutiveRedRows = consecutiveRedRows
+            } else {
+                consecutiveRedRows = 0
+            }
+
+            if (inLowerHalf && bestSubRun >= minSubBarSpan) {
+                consecutiveSubBarRows++
+                if (consecutiveSubBarRows > bestConsecutiveSubBarRows) bestConsecutiveSubBarRows = consecutiveSubBarRows
+            } else if (inLowerHalf) {
+                consecutiveSubBarRows = 0
+            }
+        }
+
+        // Primary signal: clean crimson HP bar (>= 3 consecutive rows)
+        if (bestConsecutiveRedRows >= 3) return true
+        // Secondary low-HP target fallback: clear green/blue sub-bar (>= 2 rows) + HP track/stub above
+        return bestConsecutiveSubBarRows >= 2 && totalRedStubPixels >= max(10, width / 8)
     }
 
     /**

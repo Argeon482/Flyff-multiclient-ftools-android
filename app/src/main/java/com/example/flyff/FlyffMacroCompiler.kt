@@ -355,9 +355,11 @@ object FlyffMacroCompiler {
     ): List<MacroStep> {
         val combat = profile.combatConfig
         if (!combat.enabled) return emptyList()
-        val attackSkills = combat.attackSkillKeyIds.mapNotNull { profile.skillById(it) }
+        val attackRules = combat.effectiveAttackRules(profile.skillKeys)
+            .filter { it.enabled }
+            .mapNotNull { rule -> profile.skillById(rule.skillKeyId)?.let { rule to it } }
         val cdSkills = combat.cooldownSkills.filter { it.enabled }.mapNotNull { profile.skillById(it.skillKeyId) }
-        if (attackSkills.isEmpty() && cdSkills.isEmpty()) return emptyList()
+        if (attackRules.isEmpty() && cdSkills.isEmpty()) return emptyList()
 
         val steps = mutableListOf<MacroStep>()
         val endStepId = UUID.randomUUID().toString()
@@ -382,8 +384,18 @@ object FlyffMacroCompiler {
             )
         }
 
-        for (skill in attackSkills) {
+        for ((rule, skill) in attackRules) {
             steps.addAll(keyStepsForSkill(skill))
+            val delayMs = rule.castDelayMs.coerceIn(0L, 10_000L)
+            if (delayMs > 0L) {
+                steps.add(
+                    DelayStep(
+                        label = "${skill.label} anim delay",
+                        minMs = delayMs,
+                        maxMs = delayMs
+                    )
+                )
+            }
         }
         for (skill in cdSkills) {
             steps.addAll(keyStepsForSkill(skill))
